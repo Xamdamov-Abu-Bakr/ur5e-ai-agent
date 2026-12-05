@@ -11,6 +11,7 @@ import time
 
 import ai_agent as A
 import limits as L
+import poses as PO
 import robot_sender as R
 import tour as T
 import ui as UI
@@ -25,6 +26,8 @@ COMMANDS = {
     "/ai": "describe a task in plain language (plain text without /ai works too)",
     "/robot": "visit the 8 workspace corners at the fastest allowed speed, then back to the start (no AI)",
     "/home": "validated move to HOME_POSE",
+    "/self": "what the robot knows about itself: abilities, position, room, limits, last result",
+    "/pose": "named poses: /pose save NAME | /pose list | /pose del NAME | /pose go NAME",
     "/limit": "show limits, or change one for this session:  /limit z_max 400mm",
     "/settings": "show settings;  /settings live on|off = execution lockout",
     "/log": "show the process log of the last AI task / tour",
@@ -33,12 +36,13 @@ COMMANDS = {
     "/stop": "immediate software stop (never goes through the AI)",
     "/exit": "quit (does not stop or move the robot)",
 }
-ALIASES = {"/corners": "/robot", "/tour": "/robot", "/clearscreen": "/cls"}
+ALIASES = {"/corners": "/robot", "/tour": "/robot", "/clearscreen": "/cls", "/poses": "/pose", "/whoami": "/self"}
 COMPLETIONS = list(COMMANDS) + list(ALIASES)
 BARE_COMMANDS = {c[1:] for c in COMMANDS} | {"quit"}
 
 WARN_REACH_OFF = "REACH CHECK OFF: arm reach and self-collision are NOT checked (the base keep-out cylinder still is)."
 _LAST = {"pipe": None}          # process log of the most recent task, for /log
+_AI = {"ok": True, "why": ""}   # Ollama reachable with the exact model? Built-in commands work either way.
 _CON = None                      # the Console (global so the final cleanup can restore the terminal)
 
 
@@ -59,7 +63,8 @@ def show_help():
             ("/robot [speed] [stay] [fixed]", "corner tour: 8 points one after another at the max allowed speed (or the speed you give, "
                                       "e.g. /robot 0.04 or /robot 40mm/s); 'stay' = do not return to the start; 'fixed' = keep the tool "
                                       "orientation (default: the tool turns with the arm). No AI."),
-            ("/home", COMMANDS["/home"]), ("/status", COMMANDS["/status"]),
+            ("/home", COMMANDS["/home"]), ("/status", COMMANDS["/status"]), ("/self", COMMANDS["/self"]),
+            ("/pose save|list|del|go", COMMANDS["/pose"]),
             ("/limit [name value]", COMMANDS["/limit"]), ("/settings [live on|off]", COMMANDS["/settings"]),
             ("/log", COMMANDS["/log"]), ("/clear", COMMANDS["/clear"]), ("/cls", COMMANDS["/cls"]),
             ("/stop | stop | s", COMMANDS["/stop"]), ("/exit", COMMANDS["/exit"])]
@@ -79,8 +84,12 @@ def show_help():
     UI.say(paint("           move 40 mm +X, 30 mm +Y, draw a 25 mm radius semicircle in the XZ plane, return to the start pose", "gray"))
     UI.say(paint("           repeat moving 10 mm +X five times  |  rotate the tool 30 degrees about Z, keep the position", "gray"))
     UI.say(paint("           /ai close the gripper to 30 mm with 20 N, wait 2 s, then open it fully", "gray"))
-    UI.say(paint("Primitives: movel, movej, movec (arcs), polygon, circle, home, repeat (N times), gripper, sleep.  "
-                 "NOT implemented: movep, distance, IK goals.", "gray"))
+    UI.say(paint("           touch the table below you; if you touched it close the gripper, otherwise go home", "gray"))
+    UI.say(paint("           draw a 5-pointed star of 4 cm  |  helix 3 turns r 2 cm going down 3 cm  |  draw a heart 6 cm", "gray"))
+    UI.say(paint("           where are you and how far can you go left?   (questions are answered, nothing moves)", "gray"))
+    UI.say(paint("Primitives: movel (+blend), movej, movec, polygon, circle, shape (rectangle, ellipse, star, spiral, helix, "
+                 "zigzag, figure8, heart, polyline), touch, if/else, home, repeat, gripper, sleep.  "
+                 "NOT implemented: movep, while-loops, camera, outputs.", "gray"))
     UI.say(paint("Plans always show the code; nothing runs until you choose APPROVE.", "yellow"))
 
 
@@ -135,7 +144,11 @@ def show_status(robot):
             + ("inside the reach envelope." if why is None else "OUTSIDE the envelope: " + why))
     if not robot.dry_run:
         out("  dashboard: " + json.dumps(robot.dashboard_status()))
-        out(f"  end-of-program marker register: {'available' if robot.rtde.token_available else 'unavailable'}")
+        out(f"  end-of-program marker register: {'available' if robot.rtde.token_available else 'unavailable'}; "
+            f"touch result registers: {'available' if robot.rtde.touch_available else 'unavailable'}; "
+            f"RTDE automatic reconnects so far: {robot.rtde.reconnects}")
+    if not _AI["ok"]:
+        UI.say(paint(f"  AI: NOT available ({_AI['why']})", "yellow"))
     if robot.fault_latched:
         UI.say(paint(f"  FAULT LATCHED (movement blocked): {robot.fault_latched}", "red", "bold"))
     problems = robot.readiness_problems(st)
@@ -245,7 +258,7 @@ def ask_approval(con):
 # ---------------------------------------------------------------------------------------------
 # Approval + execution (shared by AI tasks and built-in commands)
 # ---------------------------------------------------------------------------------------------
-def present_and_execute(robot, con, cand):
+def present_and_execute(robot, con, cand, agent=None):
     show_candidate(cand)
     problems = robot.readiness_problems(robot.get_state(), motion=cand.validation.has_motion)
     if not L.get_live():
@@ -286,6 +299,8 @@ def present_and_execute(robot, con, cand):
     with pipe.running("Executing"):
         res = robot.execute(cand.validation, cand.fingerprint_data["sha"])
     show_result(res)
+    if agent is not None:
+        agent.remember(cand.task, res.status, res.detail, cand.refs.get("start"))
 
 
 def fail_candidate(cand, pipe):
@@ -300,6 +315,14 @@ def fail_candidate(cand, pipe):
 # Tasks
 # ---------------------------------------------------------------------------------------------
 def run_task(robot, agent, con, text):
+    if not _AI["ok"]:
+        try:
+            A.check_ollama()
+            _AI.update(ok=True, why="")
+            note("Ollama is reachable now: AI tasks are enabled.", "green")
+        except A.LLMError as e:
+            UI.say(paint(f"AI is not available: {e}", "yellow") + "\nNothing was planned or sent. Built-in commands: /help.")
+            return
     robot.stop_requested.clear()
     agent.clear()                                   # every task starts with a fresh, small context
     pipe = UI.Pipeline(con)
@@ -321,6 +344,10 @@ def run_task(robot, agent, con, text):
                 return
             with pipe.running("Thinking"):
                 kind, obj = agent.submit(ans, log=pipe)
+        if kind == "answer":
+            out(A.banner("AI ANSWER"))
+            UI.say(paint("  " + obj.replace("\n", "\n  "), "cyan") + paint("\n  (a question: nothing was planned or sent)", "gray"))
+            return
         if kind == "unsupported":
             out(A.banner("UNSUPPORTED"))
             UI.say(paint(f"  {obj}", "yellow") + "\n  Nothing will run. Rephrase the task using the supported primitives (/help).")
@@ -342,7 +369,7 @@ def run_task(robot, agent, con, text):
         return
     UI.say(paint(f"\n{UI.SYM['ok']} AI pipeline finished in {time.monotonic() - t0:.0f} s", "green")
            + paint("   (/log shows the process log)" if not pipe.verbose else "", "gray"))
-    present_and_execute(robot, con, cand)
+    present_and_execute(robot, con, cand, agent)
 
 
 def cmd_robot(robot, agent, con, rest):
@@ -389,7 +416,53 @@ def cmd_robot(robot, agent, con, rest):
     if not cand.ok:
         fail_candidate(cand, pipe)
         return
-    present_and_execute(robot, con, cand)
+    present_and_execute(robot, con, cand, agent)
+
+
+def cmd_pose(robot, agent, con, rest):
+    """/pose save NAME | list | del NAME | go NAME. 'go' is a software plan (exact pose_ref) with the normal validation and
+    approval; a saved pose is used by the AI too ('go to NAME')."""
+    a = rest.split()
+    sub = a[0].lower() if a else "list"
+    if sub == "list":
+        data = PO.load()
+        if not data:
+            note("No named poses yet. Save the current one with /pose save NAME.", "yellow")
+        for k, v in sorted(data.items()):
+            UI.say(f"  {paint(k.ljust(24), 'cyan', 'bold')} ({v[0]:.4f}, {v[1]:.4f}, {v[2]:.4f}) m  rot [{v[3]:.3f}, {v[4]:.3f}, {v[5]:.3f}]")
+        return
+    if len(a) != 2 or sub not in ("save", "del", "delete", "go"):
+        UI.say(paint("Usage: /pose save NAME | /pose list | /pose del NAME | /pose go NAME", "yellow"))
+        return
+    name = a[1].lower()
+    if sub == "save":
+        st = robot.get_state()
+        ok, msg = PO.save(name, st.pose if st is not None else None)
+        UI.say(paint(msg, "green" if ok else "red"))
+        return
+    if sub in ("del", "delete"):
+        ok, msg = PO.delete(name)
+        UI.say(paint(msg, "green" if ok else "red"))
+        return
+    if name not in PO.load():
+        UI.say(paint(f"No saved pose '{name}'. /pose list shows them.", "red"))
+        return
+    robot.stop_requested.clear()
+    task = f"/pose go {name}"
+    agent.begin_task(task)
+    plan = {"interpretation": f"Go to the saved pose '{name}' exactly.", "operations": ["movel"],
+            "assumptions": ["Built-in /pose command (no AI)."],
+            "steps": [{"name": f"Go to {name}", "action": "movel", "description": "Exact return to a named pose.",
+                       "params": {"pose_ref": name}}],
+            "self_check": {"covers_all_requested_actions": True, "end_matches_request": True, "no_extra_steps": True}}
+    pipe = UI.Pipeline(con)
+    _LAST["pipe"] = pipe
+    with pipe.running("Validating"):
+        cand = agent.build_candidate_fixed(task, plan, "Built-in /pose command: no AI involved.", progress=pipe)
+    if not cand.ok:
+        fail_candidate(cand, pipe)
+        return
+    present_and_execute(robot, con, cand, agent)
 
 
 def do_home(robot, con):
@@ -414,8 +487,13 @@ def startup(robot, dry, con):
         UI.say(UI.rule("", "red"))
     try:
         UI.say(paint(UI.SYM["ok"] + " ", "green") + A.check_ollama())
+        _AI.update(ok=True, why="")
     except A.LLMError as e:
-        raise SystemExit(f"ERROR: {e}")
+        # No AI is no reason to lock the operator out: /home, /robot, /pose, /status, /self and /stop still work.
+        _AI.update(ok=False, why=str(e))
+        UI.say(paint(f"AI NOT AVAILABLE: {e}", "yellow", "bold")
+               + paint("\n  Built-in commands still work (/home, /robot, /pose, /status, /self, /stop). "
+                       "Start Ollama, then AI tasks work without restarting.", "yellow"))
     try:
         UI.say(paint(UI.SYM["ok"] + " ", "green") + robot.connect())
     except ConnectionError as e:
@@ -466,6 +544,11 @@ def handle_line(robot, agent, con, line):
         do_home(robot, con)
     elif low == "/robot":
         cmd_robot(robot, agent, con, rest)
+    elif low == "/self":
+        UI.say(UI.rule("self report"))
+        out("  " + A.self_report(robot, agent).replace("\n", "\n  "))
+    elif low in ("/pose", "/poses"):
+        cmd_pose(robot, agent, con, rest)
     elif low == "/clear":
         agent.clear()
         note("Task context cleared (settings, limits, connection untouched).", "green")

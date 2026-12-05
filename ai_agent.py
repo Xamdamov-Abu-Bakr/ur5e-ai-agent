@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 
 import limits as L
+import poses as PO
 import prompts as P
 import robot_sender as R
 
@@ -44,18 +45,30 @@ def render_plan(plan, steps):
            f"  Primitives:    {', '.join(str(x) for x in plan.get('operations', []) or []) or '-'}"]
     for a in plan.get("assumptions", []) or []:
         out.append(f"  Assumption:    {a}")
-    for i, s in enumerate(plan.get("steps", []) or [], 1):
-        if not isinstance(s, dict):
-            out.append(f"  {i}. (invalid step)")
-            continue
-        if s.get("action") == "repeat":
+    def walk(lst, prefix, indent):
+        for i, s in enumerate(lst or [], 1):
+            num = f"{prefix}{i}"
+            pad = "  " + "    " * indent
+            if not isinstance(s, dict):
+                out.append(f"{pad}{num}. (invalid step)")
+                continue
             p = s.get("params") if isinstance(s.get("params"), dict) else {}
-            out.append(f"  {i}. {s.get('name', '')}  [repeat x{p.get('count')}]  {s.get('description', '')}")
-            for j, b in enumerate(p.get("body") or [], 1):
-                if isinstance(b, dict):
-                    out.append(f"       {i}.{j} {b.get('name', '')}  [{b.get('action')}]  {b.get('description', '')}")
-        else:
-            out.append(f"  {i}. {s.get('name', '')}  [{s.get('action')}]  {s.get('description', '')}")
+            if s.get("action") == "repeat":
+                out.append(f"{pad}{num}. {s.get('name', '')}  [repeat x{p.get('count')}]  {s.get('description', '')}")
+                walk(p.get("body"), num + ".", indent + 1)
+            elif s.get("action") == "if":
+                try:
+                    ctext = R.cond_text(R.plan_condition(p.get("condition")))
+                except (ValueError, TypeError, KeyError):
+                    ctext = f"(invalid condition {p.get('condition')})"
+                out.append(f"{pad}{num}. {s.get('name', '')}  [IF {ctext}]  {s.get('description', '')}")
+                walk(p.get("then"), num + ".", indent + 1)
+                if p.get("else"):
+                    out.append(f"{pad}    ELSE:")
+                    walk(p.get("else"), num + ".else.", indent + 1)
+            else:
+                out.append(f"{pad}{num}. {s.get('name', '')}  [{s.get('action')}]  {s.get('description', '')}")
+    walk(plan.get("steps", []), "", 0)
     out.append(f"  -> {len(steps)} executable step(s) after software resolution")
     return "\n".join(out)
 
@@ -209,7 +222,9 @@ def ask_json(system, messages, check, stop_event=None, short=None, log=print, la
 def _check_planner(o):
     a = o.get("action")
     if a == "tool":
-        return None if o.get("tool") in ("get_robot_state", "get_limits") else "unknown tool (only get_robot_state, get_limits)"
+        return None if o.get("tool") in P.PLANNER_TOOLS else f"unknown tool (only {', '.join(P.PLANNER_TOOLS)})"
+    if a == "answer":
+        return None if isinstance(o.get("text"), str) and o["text"].strip() else "answer needs a text string"
     if a == "clarify":
         return None if isinstance(o.get("question"), str) and o["question"].strip() else "clarify needs a question string"
     if a == "unsupported":
@@ -230,7 +245,7 @@ def _check_planner(o):
         if not all(sc[k] for k in keys):
             return f"your own self_check found a problem ({sc}); fix the plan so that every check is true"
         return None
-    return "'action' must be tool, clarify, unsupported or plan"
+    return "'action' must be tool, clarify, answer, unsupported or plan"
 
 
 def _check_step_repair(o):
@@ -289,20 +304,33 @@ def _norm_step(step):
     return json.dumps({"a": step.get("action"), "p": step.get("params")}, sort_keys=True, default=str)
 
 
+def _child_list(step, j):
+    """The list and index that path element j addresses inside a repeat (body) or an if (then: j > 0, else: j < 0)."""
+    p = step["params"]
+    if step.get("action") == "if":
+        return (p["then"], j - 1) if j > 0 else (p["else"], -j - 1)
+    return p["body"], j - 1
+
+
 def _get_step(plan, path):
     s = plan["steps"][path[0] - 1]
-    return s if len(path) == 1 else s["params"]["body"][path[1] - 1]
+    for j in path[1:]:
+        lst, k = _child_list(s, j)
+        s = lst[k]
+    return s
 
 
 def _set_step(plan, path, new):
     if len(path) == 1:
         plan["steps"][path[0] - 1] = new
-    else:
-        plan["steps"][path[0] - 1]["params"]["body"][path[1] - 1] = new
+        return
+    parent = _get_step(plan, path[:-1])
+    lst, k = _child_list(parent, path[-1])
+    lst[k] = new
 
 
 def _path_text(path):
-    return ".".join(str(x) for x in path)
+    return ".".join(str(x) if x > 0 else f"else{-x}" for x in path)
 
 
 class Agent:
@@ -314,6 +342,15 @@ class Agent:
         self.pending_question = None
         self.refs = {}
         self.stop_event = robot.stop_requested
+        self.memory = {}            # survives /clear and new tasks: last task, its result, where it started/ended
+
+    def remember(self, task, status, detail, start_pose=None):
+        """Called after every executed program: the planner sees it next time ('do it again', 'go back')."""
+        st = self.robot.get_state()
+        self.memory = {"last_task": task, "last_status": status, "last_detail": detail,
+                       "last_task_start": list(start_pose) if start_pose else None,
+                       "last_end_pose": list(st.pose) if st is not None and st.pose is not None else None,
+                       "last_touch": self.robot.last_touch}
 
     def clear(self):
         self.history, self.task, self.qa, self.pending_question, self.refs = [], None, [], None, {}
@@ -332,6 +369,8 @@ class Agent:
     def _tool(self, name):
         if name == "get_limits":
             return P.limits_text()
+        if name == "get_self_report":
+            return self_report(self.robot, self)
         return P.state_summary(self.robot.get_state(), self.refs)
 
     # --- planning ---
@@ -340,17 +379,21 @@ class Agent:
         self.clear()
         st = self.robot.get_state()
         self.task = text
+        for k, v in PO.load().items():               # operator's named poses (/pose save NAME)
+            self.refs[k] = v
+        if self.memory.get("last_task_start"):
+            self.refs["last_task_start"] = list(self.memory["last_task_start"])
         if st is not None and st.pose is not None:
             self.refs["start"] = list(st.pose)
         if self.robot.session_start_pose:
             self.refs["session_start"] = list(self.robot.session_start_pose)
 
     def submit(self, user_text, log=print):
-        """One planner exchange. Returns ('clarify', q) | ('unsupported', why) | ('plan', plan_dict)."""
+        """One planner exchange. Returns ('clarify', q) | ('answer', text) | ('unsupported', why) | ('plan', plan_dict)."""
         state = self.robot.get_state()
         if self.task is None:
             self.begin_task(user_text)
-            msg = P.planner_first_message(user_text, state, self.refs)
+            msg = P.planner_first_message(user_text, state, self.refs, self.memory)
         else:
             if self.pending_question is not None:
                 self.qa.append((self.pending_question, user_text))
@@ -398,13 +441,15 @@ class Agent:
                 return "clarify", obj["question"].strip()
             if obj["action"] == "unsupported":
                 return "unsupported", obj["reason"].strip()
+            if obj["action"] == "answer":
+                return "answer", obj["text"].strip()
             return "plan", obj
         raise LLMError("The planner used its tool-call budget without producing a plan.")
 
     # --- step code ---
     def _gen_code(self, step, total, repair=None, same=False, log=print):
         """CODEGEN_MODE 'template': software renders the line. 'llm': the model writes it from exact templates."""
-        if L.CODEGEN_MODE == "template":
+        if L.CODEGEN_MODE == "template" or step["action"] in ("branch_if", "branch_else", "branch_end", "touch"):
             return R.expected_line(step), "rendered from the plan step by the exact template"
         msgs = [{"role": "user", "content": P.codegen_user_prompt(step, total, repair, same)}]
         sysmsg = P.codegen_system_prompt()
@@ -510,7 +555,15 @@ class Agent:
                 review = None
                 if res.ok:
                     progress(banner("AI REVIEW", "fresh context, full program"))
-                    review = self._review(cand, state, [_path_text(p) for p in repaired_paths], progress)
+                    try:
+                        review = self._review(cand, state, [_path_text(p) for p in repaired_paths], progress)
+                    except LLMError as e:          # the review is ADVISORY: its failure must not throw away a valid program
+                        progress(f"  [REVIEW] the advisory AI review could not run ({e}); the deterministic validator passed, "
+                                 "so the program is shown for YOUR review")
+                        review = {"approved": True, "summary": "AI review unavailable: the deterministic validator passed. "
+                                  "Read the plan and code carefully yourself.",
+                                  "findings": [{"severity": "warning", "kind": "other", "step": None,
+                                                "message": f"advisory review failed: {e}"}]}
                     cand.review = review
                     progress(render_review(review))
                     errs = _blocking_reviewer_errors(review, _facts(cand), progress)
@@ -657,7 +710,7 @@ class Agent:
         return cand
 
 
-_INDEPENDENT_PARAMS = {"v", "a", "width_mm", "force_n", "seconds"}
+_INDEPENDENT_PARAMS = {"v", "a", "width_mm", "force_n", "seconds", "condition", "retract_m", "direction"}
 
 
 def _independent(f):
@@ -696,6 +749,44 @@ def _blocking_reviewer_errors(review, facts, log):
             continue
         blocking.append(f)
     return blocking
+
+
+def self_report(robot, agent=None):
+    """Deterministic self-description: what the robot is, what it can do, where it is, what limits it, what happened last.
+    Shown by /self and given to the planner (tool get_self_report) so that it answers questions about itself from facts."""
+    st = robot.get_state()
+    out = [f"I am a UR5e arm driven by this AI motion planner ({'DRY-RUN simulation' if robot.dry_run else 'LIVE robot'}, "
+           f"execution {'ON' if L.get_live() else 'LOCKED'}, local model {L.OLLAMA_MODEL})."]
+    out.append("I can: " + ", ".join(R.exposed_actions()) + ". Branch conditions: touched, touch_distance, gripper_width, "
+               "digital_in. Shapes: " + ", ".join(R.SHAPE_TYPES) + ", plus polygon and circle.")
+    out.append("I cannot: " + "; ".join(R.NOT_IMPLEMENTED) + ".")
+    if st is None or st.pose is None:
+        out.append("Live state: UNAVAILABLE" + (f" ({robot.rtde.error})" if robot.rtde and robot.rtde.error else "") + ".")
+    else:
+        p = st.pose
+        out.append(f"TCP now: x={p[0]:.4f} y={p[1]:.4f} z={p[2]:.4f} m, {math.hypot(p[0], p[1]):.3f} m from the base axis.")
+        out.append("Room per direction: " + R.room_report(st) + ".")
+        tool = R.tool_from_state(st)
+        if tool is not None:
+            why = R.envelope_problem(st.q, tool)
+            out.append(f"Arm stretch {R.stretch_fraction(st.q) * 100:.0f}% (comfort limit {L.REACH_COMFORT_FRACTION * 100:.0f}%), "
+                       f"tool length {tool.length * 100:.1f} cm, " + ("inside my reach envelope." if why is None else f"OUTSIDE it: {why}."))
+    lim = L.get_limits()
+    out.append(f"Limits: workspace {R._box_text(lim)}, max {lim['max_speed']} m/s, {lim['max_accel']} m/s^2 "
+               f"(session-adjustable with /limit), program up to {L.MAX_PROGRAM_LINES} lines.")
+    problems = robot.readiness_problems(st)
+    out.append("Ready to move." if not problems else "NOT ready: " + " | ".join(problems))
+    names = sorted(PO.load())
+    out.append("Named poses: " + (", ".join(names) if names else "none (save one with /pose save NAME)") + ".")
+    if robot.last_touch:
+        t = robot.last_touch
+        out.append("Last touch: " + ("contact" if t.get("hit") else "no contact")
+                   + (f" after {t['distance_m'] * 1000:.1f} mm" if t.get("distance_m") is not None else "")
+                   + (" (simulated)" if t.get("simulated") else "") + ".")
+    mem = agent.memory if agent is not None else {}
+    if mem.get("last_task"):
+        out.append(f"Last task: \"{mem['last_task'][:200]}\" -> {mem.get('last_status')} ({(mem.get('last_detail') or '')[:200]}).")
+    return "\n".join(out)
 
 
 def _norm_plan(plan):

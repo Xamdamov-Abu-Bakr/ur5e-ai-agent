@@ -70,7 +70,8 @@ All arithmetic (poses, deltas, arcs, polygon corners) is done by software, not b
 ├── prompts.py        # Planner, step-repair, code, and review prompts
 ├── limits.py         # Connection, workspace, speed, gripper, and behaviour settings
 ├── ai_agent.py       # Local LLM calls, planning, review, and repair loop
-├── robot_sender.py   # Live state, validator, geometry, URScript transport, home, stop
+├── robot_sender.py   # Live state, validator (all branches), geometry, shapes, touch, URScript transport, home, stop
+├── poses.py          # Named poses (/pose save NAME), usable in plans as pose_ref
 ├── docs/             # Technical engineering report (PDF)
 ├── SECURITY.md       # Security disclosure and robot safety boundaries
 ├── .gitignore        # Generated files, local environments and execution records
@@ -152,6 +153,8 @@ In LIVE mode the program reads the robot state and can **automatically move to `
 | `/status` | Show robot state, readiness, and the active limits. |
 | `/ai <task>` | Plan a task. Plain text without `/ai` also works. |
 | `/home` | Validated move to `HOME_POSE`. |
+| `/self` | Self report: abilities, position, room per direction, reach, limits, readiness, named poses, last touch and last task. |
+| `/pose save\|list\|del\|go NAME` | Named poses stored in `poses.json`; a task can then say "go to NAME" (exact return, never adjusted). |
 | `/robot [speed] [stay] [fixed]` | Visit the corners of the workspace box one after another at the fastest allowed speed (or the given one), then return to the start pose (`stay` = do not return). By default the tool turns about the vertical with the arm's azimuth around the base (`fixed` keeps the tool orientation, which makes corners behind the base unreachable). Every segment is checked with the reach envelope: unreachable corners are skipped, unreachable corners may be adjusted or skipped, and if the straight way home is blocked the tour retraces its verified path. No AI: the plan is built by software and goes through the same validator and approval. |
 | `/log` | Show the process log of the last AI task or tour. |
 | `/cls` | Clear the screen. (`/clear` forgets the task context; it does not touch the screen.) |
@@ -183,8 +186,13 @@ In LIVE mode the program reads the robot state and can **automatically move to `
 | `gripper` | OnRobot `rg_grip(width_mm, force_N)` through the URCap. |
 | `sleep` | Wait up to 10 s. |
 | `home` | Move to `HOME_POSE`. |
+| `touch` | Tool contact: moves along a direction with `speedl` until the built-in force sensor exceeds `force_n` (or the stroke ends), `stopl` on contact, then back to the start (`after: return`) or `retract_m` off the contact (`after: stay`). The whole stroke is validated; it is shortened automatically to the workspace/reach room. Result: `touched`, `touch_distance`, RTDE output registers int 1 / float 1. |
+| `if` | Branch decided on the controller at run time: `touched`, `touch_distance_lt/gt`, `gripper_width_lt/gt_mm`, `digital_in`. `then` / `else` may hold any steps (nested up to 3). **Every** branch combination is validated (and five contact positions for `touch` with `after: stay`). |
+| `shape` | Complex figures computed by software: `rectangle` (optional rounded corners), `ellipse`, `star`, `spiral`, `helix` (3D), `zigzag` (raster scan), `figure8`, `heart`, `polyline` (own points, letters, outlines). Smooth curves are blended `movel` chains. |
+| `movel` + `blend_m` | Optional blend radius so consecutive moves flow without stopping (checked against both neighbouring segments). |
+| `answer` | Not a motion: questions ("where are you?", "how far can you go left?", "what happened?") are answered from the live state, the self report and the session memory. |
 
-Not implemented, and rejected rather than guessed: `movep`, distance queries, loops with conditions, sensors and cameras, inverse-kinematics goals for Cartesian orientations, and any other URScript.
+Not implemented, and rejected rather than guessed: `movep`, while-loops with a condition, cameras, writing outputs, inverse-kinematics goals for Cartesian orientations, and free URScript.
 
 ## Example
 
@@ -193,6 +201,10 @@ Not implemented, and rejected rather than guessed: `movep`, distance queries, lo
 ```
 
 Expected terminal flow: the planner reads the live state itself (you are not asked for coordinates), the plan and code are shown, the validator reports PASS, and the program waits for `APPROVE`.
+
+## What changed in v3 (see CHANGELOG.md)
+
+Touch (tool contact), if/else branches, nine new shapes, blended moves, nested repeats, named poses, session memory, self report and question answering; RTDE auto-reconnect, completion check for joint moves and branch-dependent end points, a non-blocking advisory review, and built-in commands that work without Ollama. Capacity limits were raised (300 program lines, 40 plan steps, repeat 100, sleep 60 s, polygons up to 36 sides). Physical speed/acceleration limits and the camera-free design are unchanged.
 
 ## Execution results
 
@@ -222,7 +234,9 @@ Expected terminal flow: the planner reads the live state itself (you are not ask
 
 - Collision checking is an approximation. The TCP path is checked against the workspace limits, and the arm's own links, tool, base column and the table are checked with a capsule model (see *Reach envelope*). External obstacles, cables and workpieces are **not** known to the program.
 - The reach validator uses local numerical inverse kinematics, not a global obstacle-aware motion planner. It does not prove that the controller will select the same joint branch or avoid external obstacles.
-- Tool contact, force-based reactions, and conditional branches (if/else) are not implemented.
+- Tool contact uses the UR5e tool-flange force/torque sensor (`get_tcp_force`, zeroed before every touch). Contact force thresholds and probing speed are configurable in section L of `limits.py`; verify them on your robot with a soft target first.
+- Conditions are evaluated on the controller. The validator walks every branch combination (up to `MAX_VALIDATION_PATHS`); a program with more combinations is refused, not guessed.
+- After an `if` whose branches end at different points, or after `touch` with `after: stay`, the next motion must be absolute (`pose`, `pose_ref`, `home`).
 - Gripper width is limited to 106 mm: the OnRobot URCap clamps the command to `110 − 2 × fingertip offset`, and the program rejects larger values instead of letting the URCap clamp them silently.
 - Gripper width confirmation needs the RTDE output register `output_double_register_0`. Without it, gripper moves report `COMPLETED_TIMED`.
 - Remote URScript cannot call the URCap's own functions directly. The gripper is driven through the URCap's XML-RPC server on the controller (`localhost:41414`). This works on the tested setup; verify it on your controller after any URCap or firmware update.

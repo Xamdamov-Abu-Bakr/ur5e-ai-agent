@@ -102,11 +102,14 @@ class RobotState:
     """A snapshot. Any field the interface did not deliver is None (shown as 'unavailable')."""
 
     def __init__(self, source, q=None, pose=None, tcp_speed=None, qd=None, robot_mode=None,
-                 safety_mode=None, runtime_state=None, token_register=None, received=None, double_register_0=None):
+                 safety_mode=None, runtime_state=None, token_register=None, received=None, double_register_0=None,
+                 int_register_1=None, double_register_1=None):
         self.source, self.q, self.pose, self.tcp_speed, self.qd = source, q, pose, tcp_speed, qd
         self.robot_mode, self.safety_mode, self.runtime_state = robot_mode, safety_mode, runtime_state
         self.token_register = token_register
         self.double_register_0 = double_register_0   # gripper width written by the program (-1.0 = not yet)
+        self.int_register_1 = int_register_1         # last touch result written by the program (1 contact, 0 none, -1 not yet)
+        self.double_register_1 = double_register_1   # last touch travel (m) written by the program
         self.received = time.monotonic() if received is None else received
 
     @property
@@ -140,7 +143,8 @@ _RTDE_FMT = {"VECTOR6D": ">6d", "VECTOR3D": ">3d", "DOUBLE": ">d", "INT32": ">i"
 _RTDE_REQUIRED = [("actual_q", "VECTOR6D"), ("actual_TCP_pose", "VECTOR6D")]
 _RTDE_OPTIONAL = [("actual_TCP_speed", "VECTOR6D"), ("actual_qd", "VECTOR6D"), ("robot_mode", "INT32"),
                   ("safety_mode", "INT32"), ("runtime_state", "UINT32"), ("output_int_register_0", "INT32"),
-                  ("output_double_register_0", "DOUBLE")]
+                  ("output_double_register_0", "DOUBLE"), ("output_int_register_1", "INT32"),
+                  ("output_double_register_1", "DOUBLE")]
 
 
 class RtdeReader:
@@ -152,9 +156,12 @@ class RtdeReader:
         self._lock = threading.Lock()
         self._thread = None
         self._stop = threading.Event()
+        self._gen = 0                # connection generation: a thread from an older connect() exits on its own
         self.token_available = False
         self.width_available = False
+        self.touch_available = False
         self.last_text_message = None
+        self.reconnects = 0
 
     # --- low level ---
     def _send(self, ptype, payload=b""):
@@ -186,8 +193,8 @@ class RtdeReader:
             return p
 
     # --- connect ---
-    def connect(self):
-        self.close()
+    def _open(self):
+        """Socket + RTDE handshake + recipe setup + start. Raises ConnectionError. Does NOT start the reader thread."""
         self.error = None
         try:
             self.sock = socket.create_connection((L.ROBOT_IP, L.RTDE_PORT), timeout=L.ROBOT_CONNECT_TIMEOUT_SECONDS)
@@ -216,16 +223,22 @@ class RtdeReader:
                     raise ConnectionError(f"RTDE type mismatch for {n}: expected {t}, got {ty}")
             self.token_available = any(n == "output_int_register_0" for n, _t in wanted)
             self.width_available = any(n == "output_double_register_0" for n, _t in wanted)
+            self.touch_available = any(n == "output_int_register_1" for n, _t in wanted)
+            self._recipe_id = resp[0]
             self._send(83)
             if self._expect(83)[0] != 1:
                 raise ConnectionError("controller did not start the RTDE stream")
-            self._recipe_id = resp[0]
         except (OSError, ConnectionError, struct.error, ValueError) as e:
             self.error = f"RTDE connect failed: {e}"
-            self.close()
+            self._close_socket()
             raise ConnectionError(self.error)
+
+    def connect(self):
+        self.close()
+        self._open()
         self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="rtde-reader", daemon=True)
+        self._gen += 1
+        self._thread = threading.Thread(target=self._run, args=(self._gen,), name="rtde-reader", daemon=True)
         self._thread.start()
 
     def _parse_data(self, payload):
@@ -246,24 +259,46 @@ class RtdeReader:
                           robot_mode=vals.get("robot_mode"), safety_mode=vals.get("safety_mode"),
                           runtime_state=vals.get("runtime_state"),
                           token_register=vals.get("output_int_register_0"),
-                          double_register_0=vals.get("output_double_register_0"))
+                          double_register_0=vals.get("output_double_register_0"),
+                          int_register_1=vals.get("output_int_register_1"),
+                          double_register_1=vals.get("output_double_register_1"))
 
-    def _run(self):
-        try:
-            while not self._stop.is_set():
-                t, p = self._recv_packet()
-                if t == 77:
-                    self.last_text_message = p[1:].decode("utf-8", "replace")
-                elif t == 85:
-                    st = self._parse_data(p)
-                    if st:
-                        with self._lock:
-                            self.latest = st
-        except (OSError, ConnectionError, struct.error) as e:
-            if not self._stop.is_set():
-                self.error = f"RTDE stream lost: {e}"
+    def _alive(self, gen):
+        return not self._stop.is_set() and gen == self._gen
+
+    def _run(self, gen):
+        """Read packets forever. A lost stream (cable, controller reboot, timeout) is NOT final any more: the reader
+        reconnects by itself every RTDE_RECONNECT_SECONDS. While it is down, get() returns None, so every motion is
+        refused (fail closed) until fresh data arrives again."""
+        while self._alive(gen):
+            try:
+                while self._alive(gen):
+                    t, p = self._recv_packet()
+                    if t == 77:
+                        self.last_text_message = p[1:].decode("utf-8", "replace")
+                    elif t == 85:
+                        st = self._parse_data(p)
+                        if st:
+                            with self._lock:
+                                self.latest = st
+            except (OSError, ConnectionError, struct.error, AttributeError) as e:
+                if not self._alive(gen):
+                    return
+                self.error = f"RTDE stream lost: {e}; reconnecting automatically"
                 with self._lock:
                     self.latest = None
+                self._close_socket()
+            while self._alive(gen):
+                time.sleep(L.RTDE_RECONNECT_SECONDS)
+                if not self._alive(gen):
+                    return
+                try:
+                    self._open()
+                    self.reconnects += 1
+                    self.error = None
+                    break
+                except ConnectionError:
+                    continue
 
     def get(self, max_age=None):
         max_age = L.STATE_MAX_AGE_SECONDS if max_age is None else max_age
@@ -271,14 +306,17 @@ class RtdeReader:
             st = self.latest
         return st if st is not None and st.age <= max_age else None
 
-    def close(self):
-        self._stop.set()
+    def _close_socket(self):
         if self.sock:
             try:
                 self.sock.close()
             except OSError:
                 pass
         self.sock = None
+
+    def close(self):
+        self._stop.set()
+        self._close_socket()
         with self._lock:
             self.latest = None
 
@@ -1083,10 +1121,10 @@ def expand_polygon(cur, poly, speed, accel):
         return None, "polygon must be an object."
     n, side, plane = poly.get("sides"), poly.get("side_m"), poly.get("plane")
     sd, turn = poly.get("start_direction"), poly.get("turn", "ccw")
-    if not (isinstance(n, int) and not isinstance(n, bool) and 3 <= n <= 12):
-        return None, "polygon.sides must be an integer 3..12."
-    if not (_num(side) and 0.0 < side <= 0.5):
-        return None, "polygon.side_m must be a number in (0, 0.5] metres."
+    if not (isinstance(n, int) and not isinstance(n, bool) and 3 <= n <= L.POLYGON_MAX_SIDES):
+        return None, f"polygon.sides must be an integer 3..{L.POLYGON_MAX_SIDES}."
+    if not (_num(side) and 0.0 < side <= L.SHAPE_MAX_SIZE_M):
+        return None, f"polygon.side_m must be a number in (0, {L.SHAPE_MAX_SIZE_M}] metres."
     if plane not in ("XY", "XZ", "YZ"):
         return None, "polygon.plane must be XY, XZ or YZ."
     if turn not in ("ccw", "cw"):
@@ -1151,7 +1189,7 @@ def expand_circle(cur, circ, speed, accel):
     return kids, None
 
 
-GEOMETRY_ACTIONS = ("polygon", "circle")
+GEOMETRY_ACTIONS = ("polygon", "circle", "shape")
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1169,9 +1207,10 @@ CAPABILITIES = {
                   '{"to_limits":{"x":"max","y":"max","z":"min"}} (go to workspace limit positions on any of x/y/z; use it for "go to xmax ymax zmin", '
                   '"to the corner", "as far as possible"; the software ADJUSTS to what the arm can comfortably reach and says so); '
                   'a target the arm cannot comfortably reach (pose, pose_ref, delta_xyz_m, move) is ADJUSTED automatically (height first, then pulled back along the path) and the plan says so; no flag is needed and the user is never asked about it; '
-                  'optional "speed_m_s","acceleration_m_s2".',
+                  'optional "speed_m_s","acceleration_m_s2","blend_m" (0..0.05 m: round the corner into the NEXT move instead of stopping; '
+                  'only when the next step is also a movel/movec).',
         "units": "metres, radians (rotation vector), degrees ONLY inside rotate.angle_deg, m/s, m/s^2.",
-        "template": "movel(p[X, Y, Z, RX, RY, RZ], a=A, v=V)",
+        "template": "movel(p[X, Y, Z, RX, RY, RZ], a=A, v=V)   or with a blend: movel(p[...], a=A, v=V, r=R)",
         "example": "movel(p[0.4, -0.1, 0.25, 1.049, 0.509, 1.623], a=0.05, v=0.02)",
         "validation": "speed/accel caps; whole straight path sampled inside the X/Y/Z workspace; rotation vector <= 2*pi.",
         "limits": "rotate keeps the TCP position and uses the controller's own inverse kinematics; no joint angles are guessed. "
@@ -1216,7 +1255,7 @@ CAPABILITIES = {
     "repeat": {
         "what": "Repeat a block of steps N times.",
         "when": "The user asks to repeat something N times.",
-        "params": '{"count": N, "body": [step, step, ...]} (body steps cannot contain another repeat).',
+        "params": '{"count": N, "body": [step, step, ...]} (the body may contain shapes, touch, if blocks and one more level of repeat).',
         "units": "count is an integer.",
         "template": "(no code of its own: software expands it into the body's lines, one validated copy per iteration)",
         "example": "repeat 5 x [movel +10 mm X]",
@@ -1254,7 +1293,7 @@ CAPABILITIES.update({
         "template": "(software expands it into n movel lines, one per side)",
         "example": '{"polygon":{"sides":5,"side_m":0.09,"plane":"XY","start_direction":"-Y","turn":"ccw"}}',
         "validation": "every side validated like movel (workspace path, speed, accel); program-size limit.",
-        "limits": "the polygon starts where the TCP is when this step runs; cannot be placed inside a repeat.",
+        "limits": "the polygon starts where the TCP is when this step runs (inside a repeat each copy starts where the last ended).",
     },
     "circle": {
         "what": "Full circle through the CURRENT TCP point, built as two 180-degree arcs.",
@@ -1265,11 +1304,65 @@ CAPABILITIES.update({
         "template": "(software expands it into two movec lines)",
         "example": '{"circle":{"plane":"XZ","center_dir":"+X","turn_toward":"+Z","radius_m":0.025}}',
         "validation": "both arcs validated like movec (radius range, arc inside workspace).",
-        "limits": "cannot be placed inside a repeat.",
+        "limits": "starts and ends at the current point.",
+    },
+    "shape": {
+        "what": "Complex figure through the CURRENT TCP point, computed by software: rectangle, ellipse, star, spiral, helix "
+                "(3D), zigzag (raster/scan), figure8, heart, or polyline (your own points).",
+        "when": "Any figure that is not a regular polygon or a plain circle: rectangles, ovals, stars, spirals, helix/screw "
+                "motion, scanning/raster patterns, figure eights, hearts, letters or custom outlines (polyline).",
+        "params": '{"shape":{"type":"rectangle","plane":"XY","dir1":"+X","dir2":"+Y","width_m":w,"height_m":h,"corner_radius_m":0}} | '
+                  '{"shape":{"type":"ellipse","plane":"XZ","dir1":"+X" (start->centre),"dir2":"+Z","radius_a_m":a,"radius_b_m":b}} | '
+                  '{"shape":{"type":"star","plane":"XY","dir1":"+X","dir2":"+Y","tips":5,"outer_radius_m":R,"inner_radius_m":r}} | '
+                  '{"shape":{"type":"spiral","plane":"XY","radius_m":R,"turns":3,"return_to_start":true}} | '
+                  '{"shape":{"type":"helix","axis_dir":"+Z","center_dir":"+X","radius_m":r,"turns":2,"height_m":h,"turn":"ccw|cw"}} | '
+                  '{"shape":{"type":"zigzag","plane":"XY","dir1":"+X" (row direction),"dir2":"+Y" (advance),"length_m":L,"step_m":s,"rows":n}} | '
+                  '{"shape":{"type":"figure8","plane":"XY","dir1":"+X","dir2":"+Y","width_m":w,"height_m":h}} | '
+                  '{"shape":{"type":"heart","plane":"XZ","dir1":"+X","dir2":"+Z" (heart up),"size_m":w}} | '
+                  '{"shape":{"type":"polyline","plane":"XY","points_mm":[[a,b],...] (in the plane, relative to the start) or [[dx,dy,dz],...],"close":true}}; '
+                  'optional "points" (curve resolution), "smooth" (blend between points), "speed_m_s","acceleration_m_s2". '
+                  'dir1/dir2 are two DIFFERENT axes of the plane (aliases: center_dir/start_direction, turn_toward).',
+        "units": "metres (points_mm in millimetres), m/s, m/s^2.",
+        "template": "(software expands it into movel lines; smooth curves use a small blend radius r between points)",
+        "example": '{"shape":{"type":"star","plane":"XY","dir1":"+X","dir2":"+Y","tips":5,"outer_radius_m":0.04}}',
+        "validation": "every segment validated like movel (workspace, base keep-out, arm reach, speed, accel, blend size).",
+        "limits": f"largest dimension {L.SHAPE_MAX_SIZE_M} m; points are exact (never ADJUSTED); orientation is kept.",
+    },
+    "touch": {
+        "what": "Tool contact: move along a direction until the built-in force sensor feels contact (or the stroke ends), "
+                "then go back to where the touch started (after=return) or stay just off the contact point (after=stay).",
+        "when": "Touch / tap / probe / find the table, a part or a wall; measure where a surface is; 'move down until you "
+                "touch something'; check whether something is there (combine with if).",
+        "params": '{"direction":"-Z" (axis or a defined word) | "direction_vec":[x,y,z], "max_distance_m":d (or max_distance_mm), '
+                  '"force_n":15, "speed_m_s":0.01, "retract_m":0.005, "after":"return"|"stay"}. '
+                  'The result is available to later if-conditions: touched, touch_distance.',
+        "units": "metres (or *_mm), newtons, m/s.",
+        "template": "touch([UX, UY, UZ], max_d=D, v=V, a=A, force=F, retract=R, mode=return|stay)",
+        "example": '{"direction":"-Z","max_distance_m":0.08,"force_n":10,"after":"return"}',
+        "validation": "the WHOLE stroke (to max_distance) is validated like a movel; force within the sensor range; speed "
+                      "capped at TOUCH_MAX_SPEED; the stroke is shortened automatically to the workspace/reach room.",
+        "limits": "after=stay makes the following pose depend on where contact happened: the next motion must then be "
+                  "absolute (pose, pose_ref, home). Uses the UR5e tool-flange force/torque sensor (zeroed before each touch).",
+    },
+    "if": {
+        "what": "Conditional branch decided ON THE ROBOT at run time: if <condition> then <steps> else <steps>.",
+        "when": "Decisions: 'if you touched something ...', 'if the part is there ...', 'if the gripper holds an object "
+                "(width above x mm) ...', 'if input 2 is on ...', 'otherwise ...'.",
+        "params": '{"condition": {"touched": true} | {"touch_distance_lt_m": d} | {"touch_distance_gt_m": d} | '
+                  '{"gripper_width_lt_mm": w} | {"gripper_width_gt_mm": w} | {"digital_in": n, "value": true}, '
+                  '"then": [steps], "else": [steps] (may be empty)}.',
+        "units": "metres, millimetres (gripper), input number 0..7.",
+        "template": "if <cond>: ... else: ... end   (one line each, written by software)",
+        "example": '{"condition":{"touched":true},"then":[{"name":"Open","action":"gripper","params":{"width_mm":80,"force_n":20}}],"else":[]}',
+        "validation": "EVERY branch is validated (all combinations, up to MAX_VALIDATION_PATHS); touched/touch_distance need "
+                      "a touch before them; gripper_width needs the gripper.",
+        "limits": f"nested at most {L.MAX_IF_DEPTH} deep. If both branches end at different points, the next motion must be "
+                  "absolute (pose, pose_ref, home).",
     },
 })
-NOT_IMPLEMENTED = ("loop (use the repeat action instead)", "movep", "distance", "inverse-kinematics solver for joint goals",
-                   "any other URScript (no variables, no while/for, no I/O, no sockets)")
+NOT_IMPLEMENTED = ("while-loops with a condition (use repeat with a count, plus if inside it)", "movep",
+                   "camera / vision", "writing outputs (digital/analog out)", "inverse-kinematics solver for joint goals",
+                   "free URScript (no variables, no sockets): only the primitives above")
 
 
 def exposed_actions():
@@ -1286,12 +1379,70 @@ def check_capabilities():
 # ----------------------------------------------------------------------------------------------
 _NUM = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
 _VEC6 = rf"({_NUM}(?:\s*,\s*{_NUM}){{5}})"
-RE_MOVEL = re.compile(rf"^movel\(\s*p\[\s*{_VEC6}\s*\]\s*,\s*a\s*=\s*({_NUM})\s*,\s*v\s*=\s*({_NUM})\s*\)$")
+RE_MOVEL = re.compile(rf"^movel\(\s*p\[\s*{_VEC6}\s*\]\s*,\s*a\s*=\s*({_NUM})\s*,\s*v\s*=\s*({_NUM})"
+                      rf"(?:\s*,\s*r\s*=\s*({_NUM}))?\s*\)$")
 RE_MOVEJ = re.compile(rf"^movej\(\s*\[\s*{_VEC6}\s*\]\s*,\s*a\s*=\s*({_NUM})\s*,\s*v\s*=\s*({_NUM})\s*\)$")
 RE_MOVEC = re.compile(rf"^movec\(\s*p\[\s*{_VEC6}\s*\]\s*,\s*p\[\s*{_VEC6}\s*\]\s*,\s*a\s*=\s*({_NUM})\s*,\s*v\s*=\s*({_NUM})"
                       rf"\s*,\s*r\s*=\s*({_NUM})\s*,\s*mode\s*=\s*(\d+)\s*\)$")
 RE_GRIP = re.compile(rf"^rg_grip\(\s*({_NUM})\s*,\s*({_NUM})\s*\)$")
 RE_SLEEP = re.compile(rf"^sleep\(\s*({_NUM})\s*\)$")
+# touch([ux, uy, uz], max_d=D, v=V, a=A, force=F, retract=R, mode=return|stay)  -- expanded to a guarded speedl loop
+RE_TOUCH = re.compile(rf"^touch\(\s*\[\s*({_NUM})\s*,\s*({_NUM})\s*,\s*({_NUM})\s*\]\s*,\s*max_d\s*=\s*({_NUM})\s*,"
+                      rf"\s*v\s*=\s*({_NUM})\s*,\s*a\s*=\s*({_NUM})\s*,\s*force\s*=\s*({_NUM})\s*,\s*retract\s*=\s*({_NUM})\s*,"
+                      rf"\s*mode\s*=\s*(return|stay)\s*\)$")
+_RE_IF = [
+    (re.compile(r"^if\s+touched\(\)\s*:$"), lambda m: {"type": "touched", "value": True}),
+    (re.compile(r"^if\s+not\s+touched\(\)\s*:$"), lambda m: {"type": "touched", "value": False}),
+    (re.compile(rf"^if\s+touch_distance\(\)\s*([<>])\s*({_NUM})\s*:$"),
+     lambda m: {"type": "touch_distance", "op": m.group(1), "value": float(m.group(2))}),
+    (re.compile(rf"^if\s+gripper_width\(\)\s*([<>])\s*({_NUM})\s*:$"),
+     lambda m: {"type": "gripper_width", "op": m.group(1), "value": float(m.group(2))}),
+    (re.compile(r"^if\s+digital_in\(\s*(\d+)\s*\)\s*:$"), lambda m: {"type": "digital_in", "index": int(m.group(1)), "value": True}),
+    (re.compile(r"^if\s+not\s+digital_in\(\s*(\d+)\s*\)\s*:$"),
+     lambda m: {"type": "digital_in", "index": int(m.group(1)), "value": False}),
+]
+CONTROL_KINDS = ("if", "else", "end")
+MOTION_KINDS = ("movel", "movej", "movec", "touch")
+# Contact positions the validator tries for a touch with mode=stay (fraction of the stroke; 1.0 = no contact at all).
+TOUCH_STAY_OUTCOMES = (1.0, 0.0, 0.25, 0.5, 0.75)
+
+
+def cond_line(cond):
+    """Canonical instruction text of a branch condition (dict from the plan resolver or the parser)."""
+    t = cond["type"]
+    if t == "touched":
+        return "if touched():" if cond["value"] else "if not touched():"
+    if t in ("touch_distance", "gripper_width"):
+        return f"if {t}() {cond['op']} {_fmt(cond['value'])}:"
+    if t == "digital_in":
+        return f"if digital_in({int(cond['index'])}):" if cond["value"] else f"if not digital_in({int(cond['index'])}):"
+    raise ValueError(f"unknown condition type {t!r}")
+
+
+def cond_text(cond):
+    """Plain-language condition for the operator."""
+    t = cond["type"]
+    if t == "touched":
+        return "the last touch felt contact" if cond["value"] else "the last touch felt NO contact"
+    if t == "touch_distance":
+        return f"the last touch travelled {'less' if cond['op'] == '<' else 'more'} than {cond['value'] * 1000:.1f} mm"
+    if t == "gripper_width":
+        return f"the measured gripper width is {'below' if cond['op'] == '<' else 'above'} {cond['value']:g} mm"
+    return f"digital input {cond['index']} is {'ON' if cond['value'] else 'OFF'}"
+
+
+def touch_brake_m(v):
+    """Worst-case travel after the stop decision: one loop slice of latency plus the stopl() braking distance."""
+    return v * 2.0 * L.TOUCH_LOOP_DT_S + v * v / (2.0 * L.TOUCH_STOP_ACCELERATION)
+
+
+def touch_end_pose(start, d, outcome):
+    """Pose after a touch. mode=return: exactly the start pose. mode=stay: contact at `outcome` x stroke, then a retract
+    (outcome 1.0 = no contact: the TCP stays at the end of the stroke)."""
+    if d["mode"] == "return":
+        return list(start)
+    travel = d["max_d"] if outcome is None or outcome >= 1.0 else max(0.0, outcome * d["max_d"] - d["retract"])
+    return [start[i] + d["dir"][i] * travel for i in range(3)] + list(start[3:])
 
 
 class Finding:
@@ -1330,41 +1481,68 @@ class Finding:
         return "\n".join(out)
 
 
+def _finite(vals):
+    if not all(map(math.isfinite, vals)):
+        raise ValueError("non-finite number")
+
+
 def parse_instruction(text):
     """One line -> (kind, dict), or raises ValueError. Whole-line strict grammar."""
     s = text.strip()
     if not s or not s.isascii() or not s.isprintable():
         raise ValueError("empty or non-ASCII/non-printable line")
-    for name, rx in (("movel", RE_MOVEL), ("movej", RE_MOVEJ)):
-        m = rx.match(s)
-        if m:
-            vals = [float(x) for x in m.group(1).split(",")]
-            a, v = float(m.group(2)), float(m.group(3))
-            if not all(map(math.isfinite, vals + [a, v])):
-                raise ValueError("non-finite number")
-            return name, {"vec": vals, "a": a, "v": v}
+    m = RE_MOVEL.match(s)
+    if m:
+        vals = [float(x) for x in m.group(1).split(",")]
+        a, v = float(m.group(2)), float(m.group(3))
+        r = float(m.group(4)) if m.group(4) is not None else 0.0
+        _finite(vals + [a, v, r])
+        if r < 0.0:
+            raise ValueError("movel blend radius r must be >= 0")
+        return "movel", {"vec": vals, "a": a, "v": v, "r": r}
+    m = RE_MOVEJ.match(s)
+    if m:
+        vals = [float(x) for x in m.group(1).split(",")]
+        a, v = float(m.group(2)), float(m.group(3))
+        _finite(vals + [a, v])
+        return "movej", {"vec": vals, "a": a, "v": v}
     m = RE_MOVEC.match(s)
     if m:
         via, to = [float(x) for x in m.group(1).split(",")], [float(x) for x in m.group(2).split(",")]
         a, v, r, mode = float(m.group(3)), float(m.group(4)), float(m.group(5)), int(m.group(6))
-        if not all(map(math.isfinite, via + to + [a, v, r])):
-            raise ValueError("non-finite number")
+        _finite(via + to + [a, v, r])
         if r < 0.0 or mode != 0:
             raise ValueError("movec needs r >= 0 and mode=0 (only that form is implemented)")
         return "movec", {"via": via, "to": to, "a": a, "v": v, "r": r}
     m = RE_GRIP.match(s)
     if m:
         w, f = float(m.group(1)), float(m.group(2))
-        if not (math.isfinite(w) and math.isfinite(f)):
-            raise ValueError("non-finite number")
+        _finite([w, f])
         return "gripper", {"width": w, "force": f}
     m = RE_SLEEP.match(s)
     if m:
         x = float(m.group(1))
-        if not math.isfinite(x):
-            raise ValueError("non-finite number")
+        _finite([x])
         return "sleep", {"seconds": x}
-    raise ValueError("not an allowed instruction (allowed: movel, movej, movec, rg_grip, sleep with the exact argument forms)")
+    m = RE_TOUCH.match(s)
+    if m:
+        nums = [float(m.group(k)) for k in range(1, 9)]
+        _finite(nums)
+        return "touch", {"dir": nums[0:3], "max_d": nums[3], "v": nums[4], "a": nums[5], "force": nums[6],
+                         "retract": nums[7], "mode": m.group(9)}
+    for rx, mk in _RE_IF:
+        m = rx.match(s)
+        if m:
+            cond = mk(m)
+            if "value" in cond and isinstance(cond["value"], float):
+                _finite([cond["value"]])
+            return "if", {"cond": cond}
+    if s == "else:":
+        return "else", {}
+    if s == "end":
+        return "end", {}
+    raise ValueError("not an allowed instruction (allowed: movel, movej, movec, rg_grip, sleep, touch, "
+                     "if <condition>: / else: / end, with the exact argument forms)")
 
 
 def _movel_time(dist, rot, v, a):
@@ -1379,12 +1557,18 @@ class ValidationResult:
     def __init__(self):
         self.findings, self.body_lines, self.sha256 = [], [], ""
         self.estimated_seconds = 0.0
-        self.final_pose = None           # expected TCP pose after the program (None if unknown)
+        self.final_pose = None           # expected TCP pose after the program (None if unknown or branch-dependent)
         self.has_motion = False
-        self.has_gripper = False         # True if the program contains any rg_grip() call
+        self.has_gripper = False         # True if the program contains any rg_grip() call or reads the gripper width
+        self.has_touch = False           # True if the program contains a touch (contact probe)
+        self.has_branches = False        # True if the program contains if/else
         self.final_q = None              # joints (rad) expected after the program, from the reach walk (None if unknown)
         self.final_pose_est = None       # like final_pose, but also after a joint move (nominal kinematics). Used ONLY by the
                                          # dry-run simulation, never to confirm completion on the real robot (2 mm tolerance)
+        self.pose_uncertain = False      # True when the end pose depends on a runtime branch or on where a touch made contact
+        self.final_joint_target = None   # exact joint target when the program ends with a movej (completion check)
+        self.final_q_est = None          # joints after the FIRST validated path (dry-run simulation only)
+        self.paths = 1                   # number of execution paths that were validated
         self.numeric_notes = []          # human-readable targets/limits evidence
         self.start_state_pose = None
 
@@ -1412,10 +1596,140 @@ def _check_state_for_validation(state, need_q):
     return f
 
 
+class _TooManyPaths(Exception):
+    pass
+
+
+def _structure_problems(parsed):
+    """Nesting of if/else/end and condition sanity, in LINE order. Returns [(line, message, param)]."""
+    probs, stack, seen_touch = [], [], False
+    for i, k, d in parsed:
+        if k == "if":
+            c = d["cond"]
+            stack.append({"line": i, "else": False, "then": 0, "els": 0})
+            if len(stack) > L.MAX_IF_DEPTH:
+                probs.append((i, f"if blocks are nested {len(stack)} deep; maximum is MAX_IF_DEPTH = {L.MAX_IF_DEPTH}.", "if"))
+            if c["type"] in ("touched", "touch_distance") and not seen_touch:
+                probs.append((i, f"the condition '{cond_line(c)}' reads the result of a touch, but no touch runs before it.",
+                              "condition"))
+            if c["type"] == "touch_distance" and not 0.0 < c["value"] <= L.TOUCH_MAX_DISTANCE_M:
+                probs.append((i, f"touch_distance threshold {c['value']} m must be in (0, {L.TOUCH_MAX_DISTANCE_M}] m.",
+                              "condition"))
+            if c["type"] == "gripper_width":
+                if not L.GRIPPER_ENABLED:
+                    probs.append((i, "gripper_width() needs the gripper (GRIPPER_ENABLED = False in limits.py).", "condition"))
+                if not 0.0 <= c["value"] <= L.GRIPPER_WIDTH_MAX_MM:
+                    probs.append((i, f"gripper_width threshold {c['value']} mm is outside 0..{L.GRIPPER_WIDTH_MAX_MM} mm.",
+                                  "condition"))
+            if c["type"] == "digital_in" and not 0 <= c["index"] < L.DIGITAL_INPUTS:
+                probs.append((i, f"digital_in({c['index']}) does not exist (standard inputs 0..{L.DIGITAL_INPUTS - 1}).",
+                              "condition"))
+        elif k == "else":
+            if not stack:
+                probs.append((i, "else: without a matching if.", "else"))
+            elif stack[-1]["else"]:
+                probs.append((i, "a second else: in the same if block.", "else"))
+            else:
+                stack[-1]["else"] = True
+        elif k == "end":
+            if not stack:
+                probs.append((i, "end without a matching if.", "end"))
+            else:
+                fr = stack.pop()
+                if fr["then"] == 0 and fr["els"] == 0:
+                    probs.append((fr["line"], "this if block contains no instruction at all.", "if"))
+        else:
+            if k == "touch":
+                seen_touch = True
+            if stack:
+                stack[-1]["els" if stack[-1]["else"] else "then"] += 1
+    for fr in stack:
+        probs.append((fr["line"], "this if block has no matching end.", "end"))
+    return probs
+
+
+def _enumerate_paths(parsed):
+    """Every execution path through the program as a list of (line, kind, data, outcome).
+    outcome: True/False for an if (branch taken), a contact fraction for touch mode=stay, else None.
+    Impossible combinations (e.g. 'touched' after a no-contact outcome) are pruned."""
+    pos = 0
+
+    def block(stop):
+        nonlocal pos
+        items = []
+        while pos < len(parsed):
+            i, k, d = parsed[pos]
+            if k in stop:
+                return items
+            pos += 1
+            if k == "if":
+                then = block(("else", "end"))
+                els = []
+                if pos < len(parsed) and parsed[pos][1] == "else":
+                    pos += 1
+                    els = block(("end",))
+                pos += 1                                   # the matching end
+                items.append(("IF", i, d, then, els))
+            else:
+                items.append(("L", i, k, d))
+        return items
+
+    def cond_ok(cond, ti, value):
+        t = cond["type"]
+        if t in ("touched", "touch_distance") and ti is not None and ti[0] == "stay":
+            f, md = ti[1], ti[2]
+            hit = f < 1.0
+            if t == "touched":
+                truth = hit == cond["value"]
+            else:
+                dist = f * md if hit else md
+                truth = dist < cond["value"] if cond["op"] == "<" else dist > cond["value"]
+            return truth == value
+        return True
+
+    def expand(items, states):
+        for it in items:
+            new = []
+            if it[0] == "L":
+                _, i, k, d = it
+                for ent, ti in states:
+                    if k == "touch" and d["mode"] == "stay":
+                        for f in TOUCH_STAY_OUTCOMES:
+                            new.append((ent + [(i, k, d, f)], ("stay", f, d["max_d"])))
+                    elif k == "touch":
+                        new.append((ent + [(i, k, d, None)], ("any",)))
+                    else:
+                        new.append((ent + [(i, k, d, None)], ti))
+            else:
+                _, i, d, then, els = it
+                for ent, ti in states:
+                    if cond_ok(d["cond"], ti, True):
+                        new += expand(then, [(ent + [(i, "if", d, True)], ti)])
+                    if cond_ok(d["cond"], ti, False):
+                        new += expand(els, [(ent + [(i, "if", d, False)], ti)])
+            states = new
+            if len(states) > L.MAX_VALIDATION_PATHS:
+                raise _TooManyPaths(len(states))
+        return states
+
+    return [ent for ent, _ti in expand(block(()), [([], None)])]
+
+
+def _path_label(entries):
+    parts = []
+    for i, k, d, o in entries:
+        if k == "if":
+            parts.append(f"line {i} {'true' if o else 'false'}")
+        elif k == "touch" and o is not None:
+            parts.append(f"line {i} " + ("no contact" if o >= 1.0 else f"contact at {o * 100:.0f}% of the stroke"))
+    return ", ".join(parts) or "main path"
+
+
 def validate_body(lines, state, steps=None, lim=None):
     """Validate instruction lines against live (or simulated) state. `steps` (optional) = list of dicts
     {"id","action","params","line_count"} describing which lines belong to which plan step.
-    Returns ValidationResult. Never executes anything."""
+    Programs with if/else (and touch mode=stay) are validated along EVERY execution path: each branch combination and
+    several contact positions. Returns ValidationResult. Never executes anything."""
     lim = lim or L.get_limits()
     res = ValidationResult()
     lines = [ln.strip() for ln in lines if ln.strip()]
@@ -1430,11 +1744,14 @@ def validate_body(lines, state, steps=None, lim=None):
                 n += 1
                 line_step[n] = st["id"]
 
-    def add(msg, ln=None, kind="plan", param=None, limit=None):
-        res.findings.append(Finding(msg, step=line_step.get(ln) if ln else None, line=ln, kind=kind, param=param,
-                                    limit=limit, instruction=lines[ln - 1] if ln else None))
+    def mk(msg, ln=None, kind="plan", param=None, limit=None):
+        return Finding(msg, step=line_step.get(ln) if ln else None, line=ln, kind=kind, param=param,
+                       limit=limit, instruction=lines[ln - 1] if ln else None)
 
-    motion_prog = any(ln.lstrip().startswith(("movel", "movej", "movec")) for ln in lines)
+    def add(msg, ln=None, kind="plan", param=None, limit=None):
+        res.findings.append(mk(msg, ln, kind, param, limit))
+
+    motion_prog = any(ln.lstrip().startswith(MOTION_KINDS) for ln in lines)
     for p in L.check_consistency(lim, include_home=motion_prog):   # gripper-only programs are not arm motion
         add("Configuration problem: " + p, kind="fatal")
     for p in check_capabilities():
@@ -1453,6 +1770,14 @@ def validate_body(lines, state, steps=None, lim=None):
             add(f"Rejected: {e}", i, kind="code")
     if res.findings:
         return res
+    for i, msg, param in _structure_problems(parsed):
+        add(msg, i, param=param)
+    if res.findings:
+        return res
+    res.has_touch = any(k == "touch" for _i, k, _d in parsed)
+    res.has_branches = any(k == "if" for _i, k, _d in parsed)
+    res.has_gripper = any(k == "gripper" or (k == "if" and d["cond"]["type"] == "gripper_width") for _i, k, d in parsed)
+    res.has_motion = any(k in MOTION_KINDS for _i, k, _d in parsed)
 
     uses_joints = any(k == "movej" for _i, k, _d in parsed)
     sf = _check_state_for_validation(state, need_q=uses_joints)
@@ -1460,253 +1785,361 @@ def validate_body(lines, state, steps=None, lim=None):
         res.findings.extend(sf)
         return res
 
-    pose = list(state.pose)
-    q = list(state.q) if state.q is not None else None
+    pose0 = list(state.pose)
+    q0 = list(state.q) if state.q is not None else None
     tool = None
-    if q is not None:
-        tool = tool_offset_from_state(q, pose)
+    if q0 is not None:
+        tool = tool_offset_from_state(q0, pose0)
         if math.sqrt(sum(t * t for t in tool)) > 0.6:
             tool = None
             if uses_joints:
                 add("TCP offset derived from live state is implausibly large (>0.6 m); cannot validate movej.", kind="fatal")
-    res.start_state_pose = list(pose)
-    if motion_prog and not _in_box(pose, lim):
-        add(f"Current TCP position ({pose[0]:.4f}, {pose[1]:.4f}, {pose[2]:.4f}) m is outside the workspace "
+    res.start_state_pose = list(pose0)
+    if motion_prog and not _in_box(pose0, lim):
+        add(f"Current TCP position ({pose0[0]:.4f}, {pose0[1]:.4f}, {pose0[2]:.4f}) m is outside the workspace "
             f"{_box_text(lim)}; every motion is refused until the robot is inside it.", kind="fatal", param="current TCP",
             limit=_box_text(lim))
-    q_known = q is not None
-    orient_known = True                  # False after a joint move that could not be converted to a TCP orientation
-    total_t = 0.0
-    rc = _Reach(state)
+    reach_broken0 = False
     if motion_prog and L.REACH_CHECK_ENABLED:
-        if rc.tool is None or rc.q is None:
+        rc0 = _Reach(state)
+        if rc0.tool is None or rc0.q is None:
             add("The arm's reach cannot be verified: the live joint positions or the tool offset are unavailable. Motion is "
                 "refused (fail closed).", kind="fatal", param="reach")
         else:
-            why0 = envelope_problem(rc.q, rc.tool)
+            why0 = envelope_problem(rc0.q, rc0.tool)
             if why0:
                 add(f"The robot is currently outside the comfortable reach envelope ({why0}). Move it by hand (jog) into the "
                     f"normal working area first; every motion is refused until then.", kind="fatal", param="current pose")
-                rc.broken = True
+                reach_broken0 = True
+    try:
+        paths = _enumerate_paths(parsed)
+    except _TooManyPaths as e:
+        add(f"The program has more than {L.MAX_VALIDATION_PATHS} possible execution paths (if/else combinations x touch "
+            f"contact positions, at least {e.args[0]}), so not every path can be validated. Use fewer branches, or touch "
+            f"with after=return.", kind="global", param="if", limit=f"MAX_VALIDATION_PATHS = {L.MAX_VALIDATION_PATHS}")
+        return res
+    res.paths = len(paths)
+    tm_v = tool_from_state(state)
 
-    def reach_fail(i, what, why, t, at):
-        where = "at the very start of the move" if t <= 0 else f"{t * 100:.0f}% of the way"
-        add(f"{what} leaves the arm's comfortable reach {where}, near ({at[0]:.3f}, {at[1]:.3f}, {at[2]:.3f}) m: "
-            f"{why}. This is NOT a workspace limit: the robot would have to stretch or fold too far, which can stop it with a "
-            f"fault.", i, param="reach",
-            limit=f"reach envelope: at most {L.REACH_COMFORT_FRACTION * 100:.0f}% of the maximum stretch, "
-                  f"{L.SELF_COLLISION_MARGIN_M * 1000:.0f} mm clearance between arm parts")
+    def walk(entries):
+        F, notes = [], []
 
-    def check_va(i, name, d):
-        if not 0 < d["v"] <= lim["max_speed"] + 1e-12:
-            add(f"{name} speed v={d['v']} m/s must be in (0, {lim['max_speed']}].", i, param="v",
-                limit=f"max_speed = {lim['max_speed']} m/s")
-        if not 0 < d["a"] <= lim["max_accel"] + 1e-12:
-            add(f"{name} acceleration a={d['a']} m/s^2 must be in (0, {lim['max_accel']}].", i, param="a",
-                limit=f"max_accel = {lim['max_accel']} m/s^2")
+        def add_p(msg, ln=None, kind="plan", param=None, limit=None):
+            F.append(mk(msg, ln, kind, param, limit))
 
-    def keepout_fail(i, what, pt):
-        add(f"{what}: the TCP path goes through the robot's own base column ({math.hypot(pt[0], pt[1]):.3f} m from the base "
-            f"axis at ({pt[0]:.3f}, {pt[1]:.3f}, {pt[2]:.3f}) m, keep-out {L.BASE_KEEPOUT_RADIUS_M:.3f} m below "
-            f"{L.BASE_KEEPOUT_HEIGHT_M:.2f} m).", i, param="reach",
-            limit=f"base keep-out radius {L.BASE_KEEPOUT_RADIUS_M:.3f} m, height {L.BASE_KEEPOUT_HEIGHT_M:.2f} m")
+        def reach_fail(i, what, why, t, at):
+            where = "at the very start of the move" if t <= 0 else f"{t * 100:.0f}% of the way"
+            add_p(f"{what} leaves the arm's comfortable reach {where}, near ({at[0]:.3f}, {at[1]:.3f}, {at[2]:.3f}) m: "
+                  f"{why}. This is NOT a workspace limit: the robot would have to stretch or fold too far, which can stop it "
+                  f"with a fault.", i, param="reach",
+                  limit=f"reach envelope: at most {L.REACH_COMFORT_FRACTION * 100:.0f}% of the maximum stretch, "
+                        f"{L.SELF_COLLISION_MARGIN_M * 1000:.0f} mm clearance between arm parts")
 
-    def box_violation(i, what, pt, param):
-        axis_info = []
-        for ax, idx in (("x", 0), ("y", 1), ("z", 2)):
-            lo, hi = lim[f"{ax}_min"], lim[f"{ax}_max"]
-            if pt[idx] < lo - 1e-9:
-                axis_info.append(f"{ax}={pt[idx]:.4f} below {ax}_min={lo:.4f}")
-            elif pt[idx] > hi + 1e-9:
-                axis_info.append(f"{ax}={pt[idx]:.4f} exceeds {ax}_max={hi:.4f}")
-        add(f"{what} leaves the workspace at ({pt[0]:.4f}, {pt[1]:.4f}, {pt[2]:.4f}) m: " + "; ".join(axis_info),
-            i, param=param, limit=_box_text(lim))
+        def check_va(i, name, d, vmax=None):
+            vmax = lim["max_speed"] if vmax is None else vmax
+            if not 0 < d["v"] <= vmax + 1e-12:
+                add_p(f"{name} speed v={d['v']} m/s must be in (0, {vmax}].", i, param="v", limit=f"max speed = {vmax} m/s")
+            if not 0 < d["a"] <= lim["max_accel"] + 1e-12:
+                add_p(f"{name} acceleration a={d['a']} m/s^2 must be in (0, {lim['max_accel']}].", i, param="a",
+                      limit=f"max_accel = {lim['max_accel']} m/s^2")
 
-    prev_movec = None
-    for i, kind, d in parsed:
-        if kind != "movec":
-            prev_movec = None           # any other instruction is a stop between arcs: the chain is broken
-        if kind in ("movel", "movec") and not orient_known:
-            add("The TCP orientation after the joint move is unknown (no tool model), so this motion cannot be verified. "
-                "Refused (fail closed).", i, param="orientation")
-        if kind == "movel":
-            tgt = d["vec"]
-            check_va(i, "movel", d)
-            if math.sqrt(sum(x * x for x in tgt[3:])) > 2 * math.pi + 1e-9:
-                add("movel rotation vector magnitude exceeds 2*pi rad (degrees given instead of radians?).", i, param="rx,ry,rz",
-                    limit="|rotvec| <= 2*pi rad")
-            dist = _dist(pose, tgt)
+        def keepout_fail(i, what, pt):
+            add_p(f"{what}: the TCP path goes through the robot's own base column ({math.hypot(pt[0], pt[1]):.3f} m from the "
+                  f"base axis at ({pt[0]:.3f}, {pt[1]:.3f}, {pt[2]:.3f}) m, keep-out {L.BASE_KEEPOUT_RADIUS_M:.3f} m below "
+                  f"{L.BASE_KEEPOUT_HEIGHT_M:.2f} m).", i, param="reach",
+                  limit=f"base keep-out radius {L.BASE_KEEPOUT_RADIUS_M:.3f} m, height {L.BASE_KEEPOUT_HEIGHT_M:.2f} m")
+
+        def box_violation(i, what, pt, param):
+            axis_info = []
+            for ax, idx in (("x", 0), ("y", 1), ("z", 2)):
+                lo, hi = lim[f"{ax}_min"], lim[f"{ax}_max"]
+                if pt[idx] < lo - 1e-9:
+                    axis_info.append(f"{ax}={pt[idx]:.4f} below {ax}_min={lo:.4f}")
+                elif pt[idx] > hi + 1e-9:
+                    axis_info.append(f"{ax}={pt[idx]:.4f} exceeds {ax}_max={hi:.4f}")
+            add_p(f"{what} leaves the workspace at ({pt[0]:.4f}, {pt[1]:.4f}, {pt[2]:.4f}) m: " + "; ".join(axis_info),
+                  i, param=param, limit=_box_text(lim))
+
+        def straight_checks(i, what, p_from, p_to, param):
+            dist = _dist(p_from, p_to)
             n = max(1, math.ceil(dist / L.PATH_SAMPLE_STEP_M))
-            bad = None
-            for k in range(n + 1):
-                f = k / n
-                pt = [pose[j] + (tgt[j] - pose[j]) * f for j in range(3)]
-                if not _in_box(pt, lim):
-                    bad = pt
-                    break
+            pts = [[p_from[j] + (p_to[j] - p_from[j]) * k / n for j in range(3)] for k in range(n + 1)]
+            bad = next((pt for pt in pts if not _in_box(pt, lim)), None)
             if bad:
-                box_violation(i, "movel path", bad, "target x,y,z")
-            ko = keepout_hit([[pose[j] + (tgt[j] - pose[j]) * k / n for j in range(3)] for k in range(n + 1)], pose)
+                box_violation(i, what, bad, param)
+            ko = keepout_hit(pts, p_from)
             if ko:
-                keepout_fail(i, "movel path", ko)
-            if rc.on:
-                ok_r, why_r, t_r = rc.advance(pose, tgt)
-                if not ok_r:
-                    reach_fail(i, "movel path", why_r, t_r, [pose[j] + (tgt[j] - pose[j]) * t_r for j in range(3)])
-            rot = rotation_angle_between(pose[3:], tgt[3:]) if d["v"] > 0 and d["a"] > 0 else 0.0
-            if d["v"] > 0 and d["a"] > 0:
-                total_t += _movel_time(dist, rot, d["v"], d["a"])
-            res.numeric_notes.append(f"line {i} movel target ({tgt[0]:.4f},{tgt[1]:.4f},{tgt[2]:.4f}) m, "
-                                     f"v={d['v']} a={d['a']}, path {dist * 1000:.1f} mm sampled every "
-                                     f"{L.PATH_SAMPLE_STEP_M * 1000:.0f} mm")
-            pose = list(tgt)
-            q_known = False
-            res.has_motion = True
-        elif kind == "movec":
-            via, to = d["via"], d["to"]
-            check_va(i, "movec", d)
-            blend = d.get("r", 0.0)
-            seg1 = _dist(pose[:3], via[:3])
-            seg2 = _dist(via[:3], to[:3])
-            if blend > BLEND_MAX_FRACTION_OF_SEGMENT * min(seg1, seg2) + 1e-12:
-                add(f"movec blend radius {blend * 1000:.2f} mm is too large for waypoints {seg1 * 1000:.1f} mm and "
-                    f"{seg2 * 1000:.1f} mm apart (controller error C171A0).", i, param="r",
-                    limit=f"r <= {BLEND_MAX_FRACTION_OF_SEGMENT} x shortest waypoint spacing")
-            if prev_movec is not None and prev_movec[1] == 0.0:
-                add("movec directly after another movec with blend r=0 is refused: the controller reports C171A1 "
-                    "'Blend radius too small in a MoveC'. Give the first movec a blend radius > 0, or put a stop between them.",
-                    prev_movec[0], param="r", limit="first movec of two in a row needs r > 0")
-            prev_movec = (i, blend)
-            for nm, pz in (("via", via), ("to", to)):
-                if math.sqrt(sum(x * x for x in pz[3:])) > 2 * math.pi + 1e-9:
-                    add(f"movec {nm} rotation vector magnitude exceeds 2*pi rad.", i, param=f"{nm}.rx,ry,rz",
-                        limit="|rotvec| <= 2*pi rad")
-            g = circle_through(pose[:3], via[:3], to[:3])
-            if g is None:
-                add("movec start, via and end points are (nearly) collinear or too close together, so no circle is defined. "
-                    "Use movel for a straight segment or choose a real arc.", i, param="via/to")
-            else:
-                r_ = g["radius"]
-                if not L.MIN_ARC_RADIUS_M <= r_ <= L.MAX_ARC_RADIUS_M:
-                    add(f"movec circle radius {r_ * 1000:.1f} mm is outside the allowed range.", i, param="radius",
-                        limit=f"{L.MIN_ARC_RADIUS_M * 1000:.0f}..{L.MAX_ARC_RADIUS_M * 1000:.0f} mm")
-                if math.degrees(g["sweep"]) > L.MAX_ARC_SWEEP_DEG:
-                    add(f"movec arc sweep {math.degrees(g['sweep']):.1f} deg is too large.", i, param="sweep",
-                        limit=f"MAX_ARC_SWEEP_DEG = {L.MAX_ARC_SWEEP_DEG}")
-                bad = next((pt for pt in arc_samples(g, L.PATH_SAMPLE_STEP_M) if not _in_box(pt, lim)), None)
-                if bad:
-                    box_violation(i, "movec arc", bad, "arc")
-                ko = keepout_hit(arc_samples(g, L.PATH_SAMPLE_STEP_M), pose)
-                if ko:
-                    keepout_fail(i, "movec arc", ko)
+                keepout_fail(i, what, ko)
+            return dist
+
+        pose, q = list(pose0), (list(q0) if q0 is not None else None)
+        rc = _Reach(state)
+        if reach_broken0:
+            rc.broken = True
+        q_known = q is not None
+        orient_known = True              # False after a joint move that could not be converted to a TCP orientation
+        total_t = 0.0
+        prev_movec = None
+        blend_wait = None                # (line, r, previous segment length) of a blended movel waiting for its successor
+        last_motion = None
+
+        def close_blend(next_seg=None):
+            nonlocal blend_wait
+            if blend_wait is None:
+                return
+            ln, r, seg = blend_wait
+            blend_wait = None
+            if next_seg is None:
+                add_p(f"movel blend radius r={r * 1000:.2f} mm, but the next instruction is not a move (or the program ends "
+                      "here). A blend needs a following movel/movec; use r=0 on the last move before a stop.", ln, param="r",
+                      limit="r = 0 before any non-motion instruction")
+            elif r > BLEND_MAX_FRACTION_OF_SEGMENT * min(seg, next_seg) + 1e-12:
+                add_p(f"movel blend radius {r * 1000:.2f} mm is too large for segments of {seg * 1000:.1f} mm and "
+                      f"{next_seg * 1000:.1f} mm (controller error C171A0 'blend too large').", ln, param="r",
+                      limit=f"r <= {BLEND_MAX_FRACTION_OF_SEGMENT} x the shorter neighbouring segment")
+
+        for i, kind, d, outcome in entries:
+            if kind != "movec":
+                prev_movec = None           # any other instruction is a stop between arcs: the chain is broken
+            if kind not in ("movel", "movec"):
+                close_blend(None)
+            if kind in ("movel", "movec", "touch") and not orient_known:
+                add_p("The TCP orientation after the joint move is unknown (no tool model), so this motion cannot be "
+                      "verified. Refused (fail closed).", i, param="orientation")
+            if kind == "if":
+                continue                    # the condition is read at run time; this path took `outcome`
+            if kind == "movel":
+                tgt = d["vec"]
+                check_va(i, "movel", d)
+                if math.sqrt(sum(x * x for x in tgt[3:])) > 2 * math.pi + 1e-9:
+                    add_p("movel rotation vector magnitude exceeds 2*pi rad (degrees given instead of radians?).", i,
+                          param="rx,ry,rz", limit="|rotvec| <= 2*pi rad")
+                if d.get("r", 0.0) > 0.05 + 1e-12:
+                    add_p(f"movel blend radius {d['r']} m is larger than 0.05 m.", i, param="r", limit="r <= 0.05 m")
+                dist = straight_checks(i, "movel path", pose, tgt, "target x,y,z")
+                close_blend(dist)
+                if d.get("r", 0.0) > 0:
+                    blend_wait = (i, d["r"], dist)
                 if rc.on:
-                    arc_pts = arc_samples(g, L.REACH_SAMPLE_STEP_M)
-                    ok_r, why_r, t_r = rc.advance_points(arc_pts, pose[3:], to[3:])
+                    ok_r, why_r, t_r = rc.advance(pose, tgt)
                     if not ok_r:
-                        reach_fail(i, "movec arc", why_r, t_r, arc_pts[min(len(arc_pts) - 1, int(t_r * (len(arc_pts) - 1)))])
+                        reach_fail(i, "movel path", why_r, t_r, [pose[j] + (tgt[j] - pose[j]) * t_r for j in range(3)])
                 if d["v"] > 0 and d["a"] > 0:
-                    total_t += _movel_time(g["length"], rotation_angle_between(pose[3:], to[3:]), d["v"], d["a"])
-                res.numeric_notes.append(f"line {i} movec radius {r_ * 1000:.1f} mm, sweep {math.degrees(g['sweep']):.1f} deg, "
-                                         f"arc {g['length'] * 1000:.1f} mm, end ({to[0]:.4f},{to[1]:.4f},{to[2]:.4f}) m, "
-                                         f"v={d['v']} a={d['a']}")
-            pose = list(to)
-            q_known = False
-            res.has_motion = True
-        elif kind == "movej":
-            tq = d["vec"]
-            if not 0 < d["v"] <= L.MAX_JOINT_SPEED + 1e-12:
-                add(f"movej speed v={d['v']} rad/s must be in (0, {L.MAX_JOINT_SPEED}].", i, param="v",
-                    limit=f"MAX_JOINT_SPEED = {L.MAX_JOINT_SPEED} rad/s")
-            if not 0 < d["a"] <= L.MAX_JOINT_ACCELERATION + 1e-12:
-                add(f"movej acceleration a={d['a']} rad/s^2 must be in (0, {L.MAX_JOINT_ACCELERATION}].", i, param="a",
-                    limit=f"MAX_JOINT_ACCELERATION = {L.MAX_JOINT_ACCELERATION} rad/s^2")
-            for j, (lo, hi) in enumerate(L.JOINT_LIMITS_RAD):
-                if not lo <= tq[j] <= hi:
-                    add(f"movej joint {j + 1} target {tq[j]:.4f} rad is outside [{lo}, {hi}] (degrees given instead of radians?).",
-                        i, param=f"q{j + 1}", limit=f"[{lo}, {hi}] rad")
-            if not q_known:
-                add("movej start joint configuration is unknown (it follows a movel/movec); the workspace path cannot be "
-                    "verified, so the move is rejected. Use movej only before any movel, or use movel.", i)
-            elif tool is not None and d["v"] > 0 and d["a"] > 0:
-                dq = max(abs(tq[j] - q[j]) for j in range(6))
-                n = 200
-                pts = []
-                for k in range(n + 1):
-                    f = k / n
-                    qq = [q[j] + (tq[j] - q[j]) * f for j in range(6)]
-                    pts.append(tcp_position_from_joints(qq, tool))
-                for pt in pts:
-                    if not _in_box(pt, lim):
-                        box_violation(i, "movej path (UR5e kinematics, TCP only)", pt, "joints")
-                        break
-                ko = keepout_hit(pts, pts[0])
-                if ko:
-                    keepout_fail(i, "movej path", ko)
-                if rc.tool is not None:
-                    for k in range(0, n + 1, 4):
-                        f = k / n
-                        qq = [q[j] + (tq[j] - q[j]) * f for j in range(6)]
-                        why_j = envelope_problem(qq, rc.tool)
-                        if why_j:
-                            reach_fail(i, "movej path", why_j, f, pts[k])
-                            break
-                if dq > 1e-9:
-                    vpk = min(d["v"], math.sqrt(d["a"] * dq))
-                    ds = 1.0 / n
-                    v_tcp = max(_dist(pts[k], pts[k + 1]) / ds for k in range(n)) * vpk / dq
-                    a_tcp = 0.0
-                    for k in range(1, n):
-                        sec = [pts[k + 1][j] - 2 * pts[k][j] + pts[k - 1][j] for j in range(3)]
-                        a_tcp = max(a_tcp, math.sqrt(sum(x * x for x in sec)) / ds ** 2)
-                    a_peak = (max(_dist(pts[k], pts[k + 1]) / ds for k in range(n)) * d["a"] / dq
-                              + a_tcp * (vpk / dq) ** 2)
-                    if v_tcp > lim["max_speed"] + 1e-9:
-                        add(f"movej would move the TCP at about {v_tcp:.3f} m/s; lower v.", i, param="v",
-                            limit=f"max_speed = {lim['max_speed']} m/s")
-                    if a_peak > lim["max_accel"] + 1e-9:
-                        add(f"movej TCP acceleration estimated at {a_peak:.3f} m/s^2; lower a.", i, param="a",
-                            limit=f"max_accel = {lim['max_accel']} m/s^2")
-                    total_t += dq / vpk + vpk / d["a"]
-                    res.numeric_notes.append(f"line {i} movej est. peak TCP speed {v_tcp:.3f} m/s, accel {a_peak:.3f} m/s^2")
-                tm_v = tool_from_state(state)
-                if tm_v is not None:                # the real orientation after the joint move: R_flange(q) * R_tool
-                    pose = pts[-1] + matrix_to_rotvec(_mm3(_flange(tq)[0], tm_v.r_tool))
-                else:                               # no tool model: later TCP motion is refused (fail closed)
-                    pose = pts[-1] + pose[3:]
-                    orient_known = False
+                    total_t += _movel_time(dist, rotation_angle_between(pose[3:], tgt[3:]), d["v"], d["a"])
+                notes.append(f"line {i} movel target ({tgt[0]:.4f},{tgt[1]:.4f},{tgt[2]:.4f}) m, v={d['v']} a={d['a']}"
+                             + (f" r={d['r'] * 1000:.1f} mm" if d.get("r") else "")
+                             + f", path {dist * 1000:.1f} mm sampled every {L.PATH_SAMPLE_STEP_M * 1000:.0f} mm")
+                pose = list(tgt)
+                q_known = False
+                last_motion = "movel"
+            elif kind == "movec":
+                via, to = d["via"], d["to"]
+                check_va(i, "movec", d)
+                close_blend(_dist(pose[:3], via[:3]))
+                blend = d.get("r", 0.0)
+                seg1 = _dist(pose[:3], via[:3])
+                seg2 = _dist(via[:3], to[:3])
+                if blend > BLEND_MAX_FRACTION_OF_SEGMENT * min(seg1, seg2) + 1e-12:
+                    add_p(f"movec blend radius {blend * 1000:.2f} mm is too large for waypoints {seg1 * 1000:.1f} mm and "
+                          f"{seg2 * 1000:.1f} mm apart (controller error C171A0).", i, param="r",
+                          limit=f"r <= {BLEND_MAX_FRACTION_OF_SEGMENT} x shortest waypoint spacing")
+                if prev_movec is not None and prev_movec[1] == 0.0:
+                    add_p("movec directly after another movec with blend r=0 is refused: the controller reports C171A1 "
+                          "'Blend radius too small in a MoveC'. Give the first movec a blend radius > 0, or put a stop "
+                          "between them.", prev_movec[0], param="r", limit="first movec of two in a row needs r > 0")
+                prev_movec = (i, blend)
+                for nm, pz in (("via", via), ("to", to)):
+                    if math.sqrt(sum(x * x for x in pz[3:])) > 2 * math.pi + 1e-9:
+                        add_p(f"movec {nm} rotation vector magnitude exceeds 2*pi rad.", i, param=f"{nm}.rx,ry,rz",
+                              limit="|rotvec| <= 2*pi rad")
+                g = circle_through(pose[:3], via[:3], to[:3])
+                if g is None:
+                    add_p("movec start, via and end points are (nearly) collinear or too close together, so no circle is "
+                          "defined. Use movel for a straight segment or choose a real arc.", i, param="via/to")
+                else:
+                    r_ = g["radius"]
+                    if not L.MIN_ARC_RADIUS_M <= r_ <= L.MAX_ARC_RADIUS_M:
+                        add_p(f"movec circle radius {r_ * 1000:.1f} mm is outside the allowed range.", i, param="radius",
+                              limit=f"{L.MIN_ARC_RADIUS_M * 1000:.0f}..{L.MAX_ARC_RADIUS_M * 1000:.0f} mm")
+                    if math.degrees(g["sweep"]) > L.MAX_ARC_SWEEP_DEG:
+                        add_p(f"movec arc sweep {math.degrees(g['sweep']):.1f} deg is too large.", i, param="sweep",
+                              limit=f"MAX_ARC_SWEEP_DEG = {L.MAX_ARC_SWEEP_DEG}")
+                    samples = arc_samples(g, L.PATH_SAMPLE_STEP_M)
+                    bad = next((pt for pt in samples if not _in_box(pt, lim)), None)
+                    if bad:
+                        box_violation(i, "movec arc", bad, "arc")
+                    ko = keepout_hit(samples, pose)
+                    if ko:
+                        keepout_fail(i, "movec arc", ko)
+                    if rc.on:
+                        arc_pts = arc_samples(g, L.REACH_SAMPLE_STEP_M)
+                        ok_r, why_r, t_r = rc.advance_points(arc_pts, pose[3:], to[3:])
+                        if not ok_r:
+                            reach_fail(i, "movec arc", why_r, t_r,
+                                       arc_pts[min(len(arc_pts) - 1, int(t_r * (len(arc_pts) - 1)))])
+                    if d["v"] > 0 and d["a"] > 0:
+                        total_t += _movel_time(g["length"], rotation_angle_between(pose[3:], to[3:]), d["v"], d["a"])
+                    notes.append(f"line {i} movec radius {r_ * 1000:.1f} mm, sweep {math.degrees(g['sweep']):.1f} deg, "
+                                 f"arc {g['length'] * 1000:.1f} mm, end ({to[0]:.4f},{to[1]:.4f},{to[2]:.4f}) m, "
+                                 f"v={d['v']} a={d['a']}")
+                pose = list(to)
+                q_known = False
+                last_motion = "movec"
+            elif kind == "touch":
+                u, md = d["dir"], d["max_d"]
+                vmax = min(lim["max_speed"], L.TOUCH_MAX_SPEED)
+                check_va(i, "touch", d, vmax)
+                if abs(_norm(u) - 1.0) > 1e-6:
+                    add_p(f"touch direction {u} is not a unit vector.", i, param="direction")
+                if not L.TOUCH_FORCE_MIN_N <= d["force"] <= L.TOUCH_FORCE_MAX_N:
+                    add_p(f"touch contact force {d['force']} N is outside the allowed range.", i, param="force_n",
+                          limit=f"[{L.TOUCH_FORCE_MIN_N}, {L.TOUCH_FORCE_MAX_N}] N")
+                if not 0.0 < md <= L.TOUCH_MAX_DISTANCE_M:
+                    add_p(f"touch stroke {md} m must be in (0, {L.TOUCH_MAX_DISTANCE_M}] m.", i, param="max_distance",
+                          limit=f"TOUCH_MAX_DISTANCE_M = {L.TOUCH_MAX_DISTANCE_M} m")
+                elif d["v"] > 0 and md <= touch_brake_m(d["v"]) + 0.001:
+                    add_p(f"touch stroke {md * 1000:.1f} mm is shorter than the stopping distance at {d['v']} m/s "
+                          f"({touch_brake_m(d['v']) * 1000:.1f} mm) plus 1 mm.", i, param="max_distance")
+                if not 0.0 <= d["retract"] <= max(md, 0.0):
+                    add_p(f"touch retract {d['retract']} m must be between 0 and the stroke {md} m.", i, param="retract_m")
+                end_max = [pose[j] + u[j] * md for j in range(3)] + list(pose[3:])
+                dist = straight_checks(i, "touch stroke", pose, end_max, "max_distance")
+                final = touch_end_pose(pose, d, outcome)
+                if rc.on:
+                    ok_r, why_r, t_r = rc.advance(pose, end_max)
+                    if not ok_r:
+                        reach_fail(i, "touch stroke", why_r, t_r, [pose[j] + u[j] * md * t_r for j in range(3)])
+                    elif _dist(end_max, final) > 1e-9:
+                        rc.advance(end_max, final)
+                if d["v"] > 0 and d["a"] > 0:
+                    back = _dist(end_max, final)
+                    total_t += 0.5 + _movel_time(dist, 0.0, d["v"], d["a"]) + _movel_time(back, 0.0, d["v"], d["a"])
+                notes.append(f"line {i} touch along ({u[0]:.3f},{u[1]:.3f},{u[2]:.3f}) up to {md * 1000:.1f} mm at "
+                             f"{d['v']} m/s, contact > {d['force']:g} N, then "
+                             + ("back to its start pose" if d["mode"] == "return" else
+                                f"stay {d['retract'] * 1000:.1f} mm off the contact point"))
+                pose = final
+                q_known = False
+                last_motion = "touch"
+            elif kind == "movej":
+                tq = d["vec"]
+                if not 0 < d["v"] <= L.MAX_JOINT_SPEED + 1e-12:
+                    add_p(f"movej speed v={d['v']} rad/s must be in (0, {L.MAX_JOINT_SPEED}].", i, param="v",
+                          limit=f"MAX_JOINT_SPEED = {L.MAX_JOINT_SPEED} rad/s")
+                if not 0 < d["a"] <= L.MAX_JOINT_ACCELERATION + 1e-12:
+                    add_p(f"movej acceleration a={d['a']} rad/s^2 must be in (0, {L.MAX_JOINT_ACCELERATION}].", i, param="a",
+                          limit=f"MAX_JOINT_ACCELERATION = {L.MAX_JOINT_ACCELERATION} rad/s^2")
+                for j, (lo, hi) in enumerate(L.JOINT_LIMITS_RAD):
+                    if not lo <= tq[j] <= hi:
+                        add_p(f"movej joint {j + 1} target {tq[j]:.4f} rad is outside [{lo}, {hi}] (degrees given instead "
+                              f"of radians?).", i, param=f"q{j + 1}", limit=f"[{lo}, {hi}] rad")
+                last_motion = "movej"
+                if not q_known:
+                    add_p("movej start joint configuration is unknown (it follows a movel/movec/touch); the workspace path "
+                          "cannot be verified, so the move is rejected. Use movej only before any Cartesian move.", i)
+                elif tool is not None and d["v"] > 0 and d["a"] > 0:
+                    dq = max(abs(tq[j] - q[j]) for j in range(6))
+                    n = 200
+                    qs = [[q[j] + (tq[j] - q[j]) * k / n for j in range(6)] for k in range(n + 1)]
+                    pts = [tcp_position_from_joints(qq, tool) for qq in qs]
+                    bad = next((pt for pt in pts if not _in_box(pt, lim)), None)
+                    if bad:
+                        box_violation(i, "movej path (UR5e kinematics, TCP only)", bad, "joints")
+                    ko = keepout_hit(pts, pts[0])
+                    if ko:
+                        keepout_fail(i, "movej path", ko)
+                    if rc.tool is not None:
+                        for k in range(0, n + 1, 4):
+                            why_j = envelope_problem(qs[k], rc.tool)
+                            if why_j:
+                                reach_fail(i, "movej path", why_j, k / n, pts[k])
+                                break
+                    if dq > 1e-9:
+                        vpk = min(d["v"], math.sqrt(d["a"] * dq))
+                        ds = 1.0 / n
+                        v_tcp = max(_dist(pts[k], pts[k + 1]) / ds for k in range(n)) * vpk / dq
+                        a_tcp = 0.0
+                        for k in range(1, n):
+                            sec = [pts[k + 1][j] - 2 * pts[k][j] + pts[k - 1][j] for j in range(3)]
+                            a_tcp = max(a_tcp, math.sqrt(sum(x * x for x in sec)) / ds ** 2)
+                        a_peak = (max(_dist(pts[k], pts[k + 1]) / ds for k in range(n)) * d["a"] / dq
+                                  + a_tcp * (vpk / dq) ** 2)
+                        if v_tcp > lim["max_speed"] + 1e-9:
+                            add_p(f"movej would move the TCP at about {v_tcp:.3f} m/s; lower v.", i, param="v",
+                                  limit=f"max_speed = {lim['max_speed']} m/s")
+                        if a_peak > lim["max_accel"] + 1e-9:
+                            add_p(f"movej TCP acceleration estimated at {a_peak:.3f} m/s^2; lower a.", i, param="a",
+                                  limit=f"max_accel = {lim['max_accel']} m/s^2")
+                        total_t += dq / vpk + vpk / d["a"]
+                        notes.append(f"line {i} movej est. peak TCP speed {v_tcp:.3f} m/s, accel {a_peak:.3f} m/s^2")
+                    if tm_v is not None:            # the real orientation after the joint move: R_flange(q) * R_tool
+                        pose = pts[-1] + matrix_to_rotvec(_mm3(_flange(tq)[0], tm_v.r_tool))
+                    else:                           # no tool model: later TCP motion is refused (fail closed)
+                        pose = pts[-1] + pose[3:]
+                        orient_known = False
+                    if rc.tool is not None:
+                        rc.q, rc.broken = list(tq), False
                 q = list(tq)
-                if rc.tool is not None:
-                    rc.q = list(tq)
-                res.has_motion = True
-                res.final_pose = None
+            elif kind == "gripper":
+                if not L.GRIPPER_ENABLED:
+                    add_p("Gripper is disabled (GRIPPER_ENABLED = False in limits.py).", i, kind="fatal")
+                if not L.GRIPPER_WIDTH_MIN_MM <= d["width"] <= L.GRIPPER_WIDTH_MAX_EFFECTIVE_MM:
+                    add_p(f"rg_grip width {d['width']} mm outside the gripper range (the URCap clamps to "
+                          f"{L.GRIPPER_WIDTH_MAX_EFFECTIVE_MM:g} mm with the {L.GRIPPER_FINGERTIP_OFFSET_MM:g} mm fingertip "
+                          f"offset).", i, param="width_mm", limit=f"[{L.GRIPPER_WIDTH_MIN_MM}, {L.GRIPPER_WIDTH_MAX_EFFECTIVE_MM:g}] mm")
+                if not L.GRIPPER_FORCE_MIN_N <= d["force"] <= L.GRIPPER_FORCE_MAX_N:
+                    add_p(f"rg_grip force {d['force']} N outside the gripper range.", i, param="force_n",
+                          limit=f"[{L.GRIPPER_FORCE_MIN_N}, {L.GRIPPER_FORCE_MAX_N}] N")
+                total_t += L.GRIPPER_MOVE_ESTIMATE_SECONDS
+                notes.append(f"line {i} rg_grip {d['width']} mm / {d['force']} N")
+            elif kind == "sleep":
+                if not 0 < d["seconds"] <= L.MAX_SLEEP_SECONDS:
+                    add_p(f"sleep({d['seconds']}) is out of range.", i, param="seconds", limit=f"(0, {L.MAX_SLEEP_SECONDS}] s")
+                else:
+                    total_t += d["seconds"]
+        close_blend(None)
+        out = {"findings": F, "notes": notes, "t": total_t, "pose": pose, "orient_known": orient_known,
+               "final_pose": list(pose) if last_motion in ("movel", "movec", "touch") else None,
+               "final_pose_est": list(pose) if last_motion and orient_known else None,
+               "final_q": list(rc.q) if (rc.tool is not None and rc.q is not None and not rc.broken) else None}
+        out["final_joint_target"] = list(q) if (last_motion == "movej" and q is not None) else None
+        if out["final_joint_target"]:
+            out["final_q"] = list(q)
+        return out
+
+    results = [walk(p) for p in paths]
+    seen = set()
+    for p, r in zip(paths, results):
+        for f in r["findings"]:
+            key = (f.line, f.param, f.kind, f.message if len(paths) == 1 else f.message[:60])
+            if key in seen:
                 continue
-            q = list(tq)
-            res.has_motion = True
-        elif kind == "gripper":
-            if not L.GRIPPER_ENABLED:
-                add("Gripper is disabled (GRIPPER_ENABLED = False in limits.py).", i, kind="fatal")
-            if not L.GRIPPER_WIDTH_MIN_MM <= d["width"] <= L.GRIPPER_WIDTH_MAX_EFFECTIVE_MM:
-                add(f"rg_grip width {d['width']} mm outside the gripper range (the URCap clamps to "
-                    f"{L.GRIPPER_WIDTH_MAX_EFFECTIVE_MM:g} mm with the {L.GRIPPER_FINGERTIP_OFFSET_MM:g} mm fingertip offset).",
-                    i, param="width_mm", limit=f"[{L.GRIPPER_WIDTH_MIN_MM}, {L.GRIPPER_WIDTH_MAX_EFFECTIVE_MM:g}] mm")
-            if not L.GRIPPER_FORCE_MIN_N <= d["force"] <= L.GRIPPER_FORCE_MAX_N:
-                add(f"rg_grip force {d['force']} N outside the gripper range.", i, param="force_n",
-                    limit=f"[{L.GRIPPER_FORCE_MIN_N}, {L.GRIPPER_FORCE_MAX_N}] N")
-            total_t += L.GRIPPER_MOVE_ESTIMATE_SECONDS
-            res.has_gripper = True
-            res.numeric_notes.append(f"line {i} rg_grip {d['width']} mm / {d['force']} N")
-        elif kind == "sleep":
-            if not 0 < d["seconds"] <= L.MAX_SLEEP_SECONDS:
-                add(f"sleep({d['seconds']}) is out of range.", i, param="seconds", limit=f"(0, {L.MAX_SLEEP_SECONDS}] s")
-            else:
-                total_t += d["seconds"]
-    res.estimated_seconds = total_t
-    res.final_q = list(rc.q) if (rc.tool is not None and rc.q is not None and not rc.broken) else None
-    last_motion = [k for _i, k, _d in parsed if k in ("movel", "movej", "movec")]
-    if last_motion and last_motion[-1] in ("movel", "movec"):
-        res.final_pose = list(pose)
-    if last_motion and orient_known:
-        res.final_pose_est = list(pose)
+            seen.add(key)
+            if len(paths) > 1:
+                f.message += f" [execution path: {_path_label(p)}]"
+            res.findings.append(f)
+    r0 = results[0]
+    res.estimated_seconds = max(r["t"] for r in results)
+    finals = [r["final_pose"] for r in results]
+    if all(fp is not None for fp in finals) and all(_dist(fp, finals[0]) < 1e-6 and
+                                                    rotation_angle_between(fp[3:], finals[0][3:]) < 1e-6 for fp in finals):
+        res.final_pose = list(finals[0])
+    elif any(fp is not None for fp in finals):
+        res.pose_uncertain = True
+    fqs = [r["final_q"] for r in results]
+    if all(fq is not None for fq in fqs) and all(max(abs(a - b) for a, b in zip(fq, fqs[0])) < 1e-6 for fq in fqs):
+        res.final_q = list(fqs[0])
+    res.final_pose_est = r0["final_pose_est"]
+    res.final_q_est = r0["final_q"]
+    fjt = [r["final_joint_target"] for r in results]
+    if all(f is not None for f in fjt) and all(max(abs(a - b) for a, b in zip(f, fjt[0])) < 1e-9 for f in fjt):
+        res.final_joint_target = list(fjt[0])
+    res.numeric_notes = list(r0["notes"])
+    if len(paths) > 1:
+        res.numeric_notes.insert(0, f"{len(paths)} execution paths validated (every if/else branch"
+                                    + (" and several touch contact positions" if any(
+                                        k == "touch" and d["mode"] == "stay" for _i, k, d in parsed) else "")
+                                    + "); duration shown = the longest path")
     res.numeric_notes.insert(0, f"workspace {_box_text(lim)}, max v {lim['max_speed']} m/s, max a {lim['max_accel']} m/s^2")
     return res
 
@@ -1722,12 +2155,237 @@ def _vec(x, n):
     return isinstance(x, list) and len(x) == n and all(_num(v) for v in x)
 
 
+# ----------------------------------------------------------------------------------------------
+# Complex shapes: the model names a shape and its sizes, software computes every point (never the model).
+# Smooth curves are chains of movel with a small blend radius, so the arm flows through the points instead of stopping.
+# ----------------------------------------------------------------------------------------------
+SHAPE_TYPES = ("rectangle", "ellipse", "star", "spiral", "helix", "zigzag", "figure8", "heart", "polyline")
+_SMOOTH_DEFAULT = {"ellipse": True, "spiral": True, "helix": True, "figure8": True, "heart": True,
+                   "rectangle": False, "star": False, "zigzag": False, "polyline": False}
+_PLANE_DEFAULT_DIRS = {"XY": ("+X", "+Y"), "XZ": ("+X", "+Z"), "YZ": ("+Y", "+Z")}
+
+
+def _shape_dirs(sh):
+    """Two in-plane unit vectors (dir1, dir2) of a shape. dir1 aliases: center_dir, start_direction; dir2: turn_toward."""
+    plane = sh.get("plane", "XY")
+    if plane not in _PLANE_DEFAULT_DIRS:
+        raise ValueError("shape.plane must be XY, XZ or YZ")
+    t1 = sh.get("dir1", sh.get("center_dir", sh.get("start_direction", _PLANE_DEFAULT_DIRS[plane][0])))
+    t2 = sh.get("dir2", sh.get("turn_toward", _PLANE_DEFAULT_DIRS[plane][1]))
+    d1, d2 = _parse_axis_dir(t1), _parse_axis_dir(t2)
+    if d1 is None or d2 is None:
+        raise ValueError("shape directions must look like '+X', '-Z' ...")
+    if d1[1] == d2[1] or d1[1] not in plane or d2[1] not in plane:
+        raise ValueError(f"the two shape directions must be two DIFFERENT axes of plane {plane} (got {t1}, {t2})")
+    return d1[0], d2[0]
+
+
+def _pos_size(sh, key, default=None, allow_zero=False):
+    v = sh.get(key, default)
+    if v is None and default is None:
+        raise ValueError(f"shape.{key} is required (metres)")
+    if not _num(v) or v < 0 or (v == 0 and not allow_zero) or v > L.SHAPE_MAX_SIZE_M:
+        raise ValueError(f"shape.{key} must be a number in ({'0' if not allow_zero else '[0'}, {L.SHAPE_MAX_SIZE_M}] metres "
+                         f"(got {v!r}; millimetres given as metres?)")
+    return float(v)
+
+
+def _count(sh, key, default, lo, hi):
+    v = sh.get(key, default)
+    if not (isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi):
+        raise ValueError(f"shape.{key} must be an integer {lo}..{hi} (got {v!r})")
+    return v
+
+
+def shape_offsets(sh):
+    """Shape spec -> (list of 3D offsets from the start point, closed?, smooth default). Raises ValueError."""
+    if not isinstance(sh, dict):
+        raise ValueError("shape must be an object")
+    typ = sh.get("type")
+    if typ not in SHAPE_TYPES:
+        raise ValueError(f"shape.type must be one of {', '.join(SHAPE_TYPES)}")
+    n_def = L.SHAPE_DEFAULT_POINTS
+    add = lambda a, b: [a[i] + b[i] for i in range(3)]
+    sc = lambda v, k: [v[i] * k for i in range(3)]
+    if typ == "helix":
+        ax = _parse_axis_dir(sh.get("axis_dir", "+Z"))
+        cd = _parse_axis_dir(sh.get("center_dir", "+X"))
+        if ax is None or cd is None or ax[1] == cd[1]:
+            raise ValueError("helix needs axis_dir and center_dir as two DIFFERENT axes, e.g. axis_dir '+Z', center_dir '+X'")
+        r = _pos_size(sh, "radius_m")
+        h = _pos_size(sh, "height_m", 0.0, allow_zero=True)
+        turns = sh.get("turns", 2)
+        if not _num(turns) or not 0 < turns <= 10:
+            raise ValueError("helix.turns must be a number in (0, 10]")
+        sense = 1.0 if sh.get("turn", "ccw") == "ccw" else -1.0
+        a_, d1 = ax[0], cd[0]
+        w = sc(_cross(a_, sc(d1, -1.0)), sense)
+        per = _count(sh, "points_per_turn", 24, 8, 72)
+        n = max(8, int(math.ceil(per * turns)))
+        pts = []
+        for k in range(1, n + 1):
+            th = 2 * math.pi * turns * k / n
+            pts.append(add(add(sc(d1, r * (1 - math.cos(th))), sc(w, r * math.sin(th))), sc(a_, h * k / n)))
+        return pts, abs(turns - round(turns)) < 1e-9 and h == 0.0, True
+    d1, d2 = _shape_dirs(sh)
+    p2 = lambda a, b: add(sc(d1, a), sc(d2, b))
+    if typ == "rectangle":
+        w, h = _pos_size(sh, "width_m"), _pos_size(sh, "height_m")
+        return [p2(w, 0), p2(w, h), p2(0, h), p2(0, 0)], True, False
+    if typ == "ellipse":
+        ra = _pos_size(sh, "radius_a_m", sh.get("radius_m"))
+        rb = _pos_size(sh, "radius_b_m", sh.get("radius_m", ra))
+        n = _count(sh, "points", n_def, 8, 200)
+        return [p2(ra * (1 - math.cos(2 * math.pi * k / n)), rb * math.sin(2 * math.pi * k / n)) for k in range(1, n + 1)], True, True
+    if typ == "star":
+        m = _count(sh, "tips", 5, 3, 12)
+        ro = _pos_size(sh, "outer_radius_m")
+        ri = _pos_size(sh, "inner_radius_m", 0.382 * ro)
+        if ri >= ro:
+            raise ValueError("star.inner_radius_m must be smaller than outer_radius_m")
+        pts = []
+        for k in range(1, 2 * m + 1):
+            rk, ph = (ro if k % 2 == 0 else ri), math.pi * k / m
+            pts.append(p2(ro - rk * math.cos(ph), rk * math.sin(ph)))
+        return pts, True, False
+    if typ == "spiral":
+        rmax = _pos_size(sh, "radius_m")
+        turns = sh.get("turns", 3)
+        if not _num(turns) or not 0 < turns <= 10:
+            raise ValueError("spiral.turns must be a number in (0, 10]")
+        per = _count(sh, "points_per_turn", 24, 8, 72)
+        n = max(8, int(math.ceil(per * turns)))
+        pts = []
+        for k in range(1, n + 1):
+            th = 2 * math.pi * turns * k / n
+            rr = rmax * k / n
+            pts.append(p2(rr * math.cos(th) - 0.0, rr * math.sin(th)))
+        if sh.get("return_to_start", True) is not False:
+            pts.append([0.0, 0.0, 0.0])
+        return pts, False, True
+    if typ == "zigzag":
+        ln, st = _pos_size(sh, "length_m"), _pos_size(sh, "step_m")
+        rows = _count(sh, "rows", 4, 2, 60)
+        pts, x = [], 0.0
+        for k in range(rows):
+            x = ln if k % 2 == 0 else 0.0
+            pts.append(p2(x, k * st))
+            if k < rows - 1:
+                pts.append(p2(x, (k + 1) * st))
+        if sh.get("return_to_start", False) is True:
+            pts.append([0.0, 0.0, 0.0])
+        return pts, False, False
+    if typ == "figure8":
+        w, h = _pos_size(sh, "width_m"), _pos_size(sh, "height_m", sh.get("width_m", 0) * 0.5)
+        n = _count(sh, "points", n_def, 12, 200)
+        return [p2(0.5 * w * math.sin(2 * math.pi * k / n), h * math.sin(2 * math.pi * k / n) * math.cos(2 * math.pi * k / n))
+                for k in range(1, n + 1)], True, True
+    if typ == "heart":
+        s = _pos_size(sh, "size_m") / 32.0
+        n = _count(sh, "points", n_def, 16, 200)
+        pts = []
+        for k in range(1, n + 1):
+            t = 2 * math.pi * k / n
+            x = 16 * math.sin(t) ** 3
+            y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t) - 5.0
+            pts.append(p2(s * x, s * y))
+        return pts, True, True
+    # polyline: points relative to the START, either 2D in the plane (dir1, dir2) or 3D base-frame offsets
+    raw = sh.get("points_m", sh.get("points_mm"))
+    scale = 1.0 if "points_m" in sh else 0.001
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 200:
+        raise ValueError("polyline needs points_m (or points_mm): a list of 1..200 points relative to the start, each [a, b] "
+                         "in the plane (dir1, dir2) or [dx, dy, dz] in the base frame")
+    pts = []
+    for p in raw:
+        if _vec(p, 2):
+            pts.append(p2(p[0] * scale, p[1] * scale))
+        elif _vec(p, 3):
+            pts.append([p[0] * scale, p[1] * scale, p[2] * scale])
+        else:
+            raise ValueError(f"polyline point {p!r} must be [a, b] or [dx, dy, dz] numbers")
+        if max(abs(c) for c in pts[-1]) > L.SHAPE_MAX_SIZE_M:
+            raise ValueError(f"polyline point {p!r} is more than {L.SHAPE_MAX_SIZE_M} m from the start (units?)")
+    closed = sh.get("close", False) is True
+    if closed:
+        pts.append([0.0, 0.0, 0.0])
+    return pts, closed, False
+
+
+def expand_shape(cur, sh, speed, accel):
+    """Shape through the CURRENT TCP point -> (list of movel step dicts, error or None). Orientation is kept."""
+    try:
+        offs, closed, smooth_def = shape_offsets(sh)
+    except (ValueError, TypeError) as e:
+        return None, f"Invalid shape: {e}"
+    smooth = sh.get("smooth", smooth_def) is not False
+    p0 = list(cur[:3])
+    pts = []
+    for o in offs:
+        p = [p0[i] + o[i] for i in range(3)]
+        if pts and _dist(p, pts[-1]) < 0.0005:
+            continue                                   # drop points closer than 0.5 mm (no zero-length segments)
+        if not pts and _dist(p, p0) < 0.0005:
+            continue
+        pts.append(p)
+    if closed and pts:
+        pts[-1] = p0                                   # exact closure on the start point
+    if not pts:
+        return None, "Invalid shape: it has no extent (all points coincide with the start)."
+    corner = sh.get("corner_radius_m", 0.0)
+    if not (_num(corner) and 0.0 <= corner <= 0.05):
+        return None, "Invalid shape: corner_radius_m must be a number in [0, 0.05] metres."
+    want_r = L.SHAPE_BLEND_M if smooth else float(corner)
+    kids, prev = [], p0
+    for k, p in enumerate(pts):
+        r = 0.0
+        if want_r > 0 and k < len(pts) - 1:
+            r = min(want_r, 0.24 * min(_dist(prev, p), _dist(p, pts[k + 1])))
+            r = 0.0 if r < 1e-5 else round(r, 6)
+        kids.append({"name": f"{sh.get('type')} point {k + 1}/{len(pts)}", "action": "movel",
+                     "description": f"Shape point {k + 1} of {len(pts)}.",
+                     "params": {"pose": [round(x, 9) for x in p] + [round(x, 9) for x in cur[3:]],
+                                "speed_m_s": speed, "acceleration_m_s2": accel, "blend_m": r}})
+        prev = p
+    return kids, None
+
+
+def plan_condition(c):
+    """Planner condition object -> canonical condition dict, or raises ValueError (message for the planner)."""
+    if not isinstance(c, dict) or not c:
+        raise ValueError('condition must be an object such as {"touched": true}')
+    keys = [k for k in ("touched", "touch_distance_lt_m", "touch_distance_gt_m", "touch_distance_lt_mm",
+                        "touch_distance_gt_mm", "gripper_width_lt_mm", "gripper_width_gt_mm", "digital_in") if k in c]
+    if len(keys) != 1:
+        raise ValueError("condition needs EXACTLY ONE of touched, touch_distance_lt_m/_gt_m (or _mm), "
+                         "gripper_width_lt_mm/_gt_mm, digital_in")
+    k = keys[0]
+    v = c[k]
+    if k == "touched":
+        if not isinstance(v, bool):
+            raise ValueError("condition.touched must be true or false")
+        return {"type": "touched", "value": v}
+    if k == "digital_in":
+        if not (isinstance(v, int) and not isinstance(v, bool)):
+            raise ValueError("condition.digital_in must be the input number (integer)")
+        val = c.get("value", True)
+        if not isinstance(val, bool):
+            raise ValueError("condition.value (for digital_in) must be true or false")
+        return {"type": "digital_in", "index": v, "value": val}
+    if not _num(v):
+        raise ValueError(f"condition.{k} must be a number")
+    op = "<" if "_lt_" in k else ">"
+    if k.startswith("touch_distance"):
+        return {"type": "touch_distance", "op": op, "value": round(float(v) / (1000.0 if k.endswith("_mm") else 1.0), 9)}
+    return {"type": "gripper_width", "op": op, "value": float(v)}
+
+
 def resolve_plan(plan, state, lim=None, refs=None):
-    """Fill defaults, expand `repeat`, turn delta/pose_ref/rotate/arc into absolute numbers.
-    Returns (resolved_steps, findings). Every finding carries `src` = path of the offending PLAN step
-    (e.g. (3,) or (2, 1) inside a repeat) so repairs can touch exactly that step."""
+    """Fill defaults, expand `repeat` (nested too), `if` blocks, shapes; turn delta/pose_ref/rotate/arc/touch into exact
+    numbers. Returns (resolved_steps, findings). Every finding carries `src` = path of the offending PLAN step
+    (e.g. (3,), (2, 1) inside a repeat, (4, -1) = first step of the else-branch of step 4) so repairs touch exactly that step."""
     refs = refs or {}
-    findings, flat = [], []
+    findings = []
     raw = plan.get("steps")
     if not isinstance(raw, list) or not raw:
         return [], [Finding("Plan has no steps.", kind="global")]
@@ -1740,44 +2398,24 @@ def resolve_plan(plan, state, lim=None, refs=None):
     def bad(msg, path, name=None, param=None, limit=None):
         findings.append(Finding(msg, kind="plan", param=param, limit=limit, src=tuple(path), step_name=name))
 
-    for i, s in enumerate(raw, 1):
-        if not isinstance(s, dict):
-            bad("Step is not an object.", (i,))
-            continue
-        if s.get("action") == "repeat":
-            p = s.get("params") if isinstance(s.get("params"), dict) else {}
-            cnt, body = p.get("count"), p.get("body")
-            nm = str(s.get("name", f"Step {i}"))[:80]
-            if "repeat" not in avail:
-                bad("repeat is not enabled.", (i,), nm, "action")
-            elif not (isinstance(cnt, int) and not isinstance(cnt, bool) and 1 <= cnt <= L.MAX_REPEAT_COUNT):
-                bad("repeat.count must be an integer.", (i,), nm, "count", f"1..{L.MAX_REPEAT_COUNT}")
-            elif not isinstance(body, list) or not body or not all(isinstance(b, dict) for b in body):
-                bad("repeat.body must be a non-empty list of steps.", (i,), nm, "body")
-            elif any(b.get("action") == "repeat" for b in body):
-                bad("Nested repeat is not supported.", (i,), nm, "body")
-            elif any(b.get("action") in GEOMETRY_ACTIONS for b in body):
-                bad("polygon / circle cannot be inside a repeat; put them at the top level.", (i,), nm, "body")
-            else:
-                for k in range(1, cnt + 1):
-                    for j, b in enumerate(body, 1):
-                        flat.append(((i, j), b, (k, cnt, nm, "repeat")))
-        else:
-            flat.append(((i,), s, None))
-    if len(flat) > L.MAX_PROGRAM_LINES:
-        findings.append(Finding(f"The plan expands to {len(flat)} steps; maximum program size is {L.MAX_PROGRAM_LINES} lines.",
-                                kind="global", limit=f"MAX_PROGRAM_LINES = {L.MAX_PROGRAM_LINES}"))
-        flat = flat[:L.MAX_PROGRAM_LINES]
-
     cur = list(state.pose) if state is not None and state.pose is not None else None
     q = list(state.q) if state is not None and state.q is not None else None
     tool = tool_offset_from_state(q, cur) if (q and cur) else None
     rc = _Reach(state)
+    uncertain = False                     # True: the pose depends on a runtime branch / touch contact point
     steps = []
     reported = set()
-    pending = deque(flat)
+    ifstack = []
+    pending = deque(((i,), s, None, None) for i, s in enumerate(raw, 1))
+    overflow = False
     while pending:
-        path, s, rep = pending.popleft()
+        path, s, rep, marker = pending.popleft()
+        if len(steps) >= L.MAX_PROGRAM_LINES:
+            overflow = True
+            break
+        if not isinstance(s, dict):
+            bad("Step is not an object.", path)
+            continue
         act, params = s.get("action"), s.get("params")
         name = str(s.get("name", f"Step {path[0]}"))[:80]
         desc = str(s.get("description", ""))[:400]
@@ -1788,6 +2426,46 @@ def resolve_plan(plan, state, lim=None, refs=None):
             if path not in reported:           # one report per plan step, not per repeat iteration
                 reported.add(path)
                 bad(msg, path, name, param_override or param, limit)
+
+        def no_pose(what):
+            if uncertain:
+                fail(f"{what} is relative to where the TCP is, but at this point the pose depends on a RUN-TIME result "
+                     "(if/else branches that end at different points, or a touch with after=\"stay\"). Use an absolute "
+                     "target here (pose, pose_ref, home), make both branches end at the same point, or use touch with "
+                     "after=\"return\".", "params")
+            else:
+                fail(f"{what} needs the current TCP pose, which is unavailable.", "params")
+
+        if marker is not None:                 # if / else / end of an if block (pose bookkeeping for both branches)
+            if marker == "if":
+                ifstack.append({"cur": None if cur is None else list(cur), "unc": uncertain,
+                                "rcq": None if rc.q is None else list(rc.q), "rcb": rc.broken, "then": None})
+                rp, out_action = {"cond": s["cond"]}, "branch_if"
+                note = "IF " + cond_text(s["cond"])
+            elif marker == "else":
+                fr = ifstack[-1]
+                fr["then"] = (cur, uncertain, rc.q, rc.broken)
+                cur = None if fr["cur"] is None else list(fr["cur"])
+                uncertain, rc.q, rc.broken = fr["unc"], (None if fr["rcq"] is None else list(fr["rcq"])), fr["rcb"]
+                rp, out_action = {}, "branch_else"
+            else:
+                fr = ifstack.pop()
+                a_end = fr["then"] if fr["then"] is not None else (cur, uncertain, rc.q, rc.broken)
+                b_end = (cur, uncertain, rc.q, rc.broken) if fr["then"] is not None else (fr["cur"], fr["unc"], fr["rcq"], fr["rcb"])
+                same = (a_end[0] is not None and b_end[0] is not None and not a_end[1] and not b_end[1]
+                        and _dist(a_end[0], b_end[0]) < 1e-6 and rotation_angle_between(a_end[0][3:], b_end[0][3:]) < 1e-6)
+                if same:
+                    cur, uncertain, rc.q, rc.broken = list(a_end[0]), False, a_end[2], a_end[3]
+                else:
+                    cur, uncertain, rc.broken = None, True, True
+                    note = ("the two branches end at different points: the steps after this block must use absolute "
+                            "targets (pose, pose_ref, home)")
+                rp, out_action = {}, "branch_end"
+            if rep:
+                name = f"{name} [{rep[3]} {rep[0]}/{rep[1]}]"
+            steps.append({"id": len(steps) + 1, "src": path, "name": name, "description": desc, "action": out_action,
+                          "plan_action": "if", "params": rp, "repeat": rep, "note": note, "adjusted": False})
+            continue
         if act not in avail:
             fail(f"Action '{act}' is not implemented. Available: {', '.join(avail)}. "
                  f"Not implemented: {'; '.join(NOT_IMPLEMENTED)}.", "action")
@@ -1797,9 +2475,53 @@ def resolve_plan(plan, state, lim=None, refs=None):
         if not isinstance(params, dict):
             fail("params must be an object.", "params")
             continue
+        if act == "repeat":
+            cnt, body = params.get("count"), params.get("body")
+            depth = (rep[4] if rep and len(rep) > 4 else 0) + 1
+            if not (isinstance(cnt, int) and not isinstance(cnt, bool) and 1 <= cnt <= L.MAX_REPEAT_COUNT):
+                fail("repeat.count must be an integer.", "count", f"1..{L.MAX_REPEAT_COUNT}")
+            elif not isinstance(body, list) or not body or not all(isinstance(b, dict) for b in body):
+                fail("repeat.body must be a non-empty list of steps.", "body")
+            elif depth > 2:
+                fail("repeat can be nested at most 2 deep.", "body")
+            elif len(steps) + len(pending) + cnt * len(body) > L.MAX_PROGRAM_LINES:
+                fail(f"repeat {cnt} x {len(body)} step(s) would make the program longer than {L.MAX_PROGRAM_LINES} lines.",
+                     "count", f"MAX_PROGRAM_LINES = {L.MAX_PROGRAM_LINES}")
+            else:
+                for k in range(cnt, 0, -1):
+                    for j in range(len(body), 0, -1):
+                        pending.appendleft((path + (j,), body[j - 1], (k, cnt, name, "repeat", depth), None))
+            continue
+        if act == "if":
+            try:
+                cond = plan_condition(params.get("condition"))
+            except ValueError as e:
+                fail(str(e), "condition")
+                continue
+            then, els = params.get("then"), params.get("else", [])
+            if not isinstance(then, list) or not then or not all(isinstance(b, dict) for b in then):
+                fail("if.then must be a non-empty list of steps.", "then")
+                continue
+            if els is None:
+                els = []
+            if not isinstance(els, list) or not all(isinstance(b, dict) for b in els):
+                fail("if.else must be a list of steps (it may be empty).", "else")
+                continue
+            if len(ifstack) >= L.MAX_IF_DEPTH:
+                fail(f"if blocks can be nested at most {L.MAX_IF_DEPTH} deep.", "then", f"MAX_IF_DEPTH = {L.MAX_IF_DEPTH}")
+                continue
+            items = [(path, {"name": name, "description": desc, "cond": cond}, rep, "if")]
+            items += [(path + (j,), b, rep, None) for j, b in enumerate(then, 1)]
+            if els:
+                items.append((path, {"name": name + " (else)", "description": "otherwise"}, rep, "else"))
+                items += [(path + (-j,), b, rep, None) for j, b in enumerate(els, 1)]
+            items.append((path, {"name": name + " (end)", "description": "end of the if block"}, rep, "end"))
+            for it in reversed(items):
+                pending.appendleft(it)
+            continue
         if act in GEOMETRY_ACTIONS:
             if cur is None:
-                fail(f"{act} needs the current TCP pose, which is unavailable.", "params")
+                no_pose(act)
                 continue
             sp_g = params.get("speed_m_s", L.DEFAULT_TCP_SPEED)
             ac_g = params.get("acceleration_m_s2", L.DEFAULT_TCP_ACCELERATION)
@@ -1808,18 +2530,20 @@ def resolve_plan(plan, state, lim=None, refs=None):
                 continue
             if act == "polygon":
                 kids, err = expand_polygon(cur, params.get("polygon"), sp_g, ac_g)
-            else:
+            elif act == "circle":
                 kids, err = expand_circle(cur, params.get("circle"), sp_g, ac_g)
+            else:
+                kids, err = expand_shape(cur, params.get("shape"), sp_g, ac_g)
             if err:
                 fail(err, act)
                 continue
             if len(steps) + len(pending) + len(kids) > L.MAX_PROGRAM_LINES:
-                fail(f"{act} would make the program longer than {L.MAX_PROGRAM_LINES} lines.", act,
-                     f"MAX_PROGRAM_LINES = {L.MAX_PROGRAM_LINES}")
+                fail(f"{act} would make the program longer than {L.MAX_PROGRAM_LINES} lines (it has {len(kids)} points).",
+                     act, f"MAX_PROGRAM_LINES = {L.MAX_PROGRAM_LINES}")
                 continue
-            label = "side" if act == "polygon" else "arc"
+            label = {"polygon": "side", "circle": "arc"}.get(act, "point")
             for kk, kid in reversed(list(enumerate(kids, 1))):
-                pending.appendleft(((path[0],), kid, (kk, len(kids), None, label)))
+                pending.appendleft((path, kid, (kk, len(kids), None, label), None))
             continue
         rp = {}
         out_action = act
@@ -1835,13 +2559,20 @@ def resolve_plan(plan, state, lim=None, refs=None):
             rp = {"pose": [round(x, 9) for x in new], "speed_m_s": sp, "acceleration_m_s2": ac}
             if cur is not None:
                 rc.advance(cur, new)
-            cur, q = new, None
+            cur, q, uncertain = new, None, False
         elif act == "movel":
             modes = [k for k in ("delta_xyz_m", "pose", "xyz_m", "pose_ref", "rotate", "until_limit", "move", "to_limits") if k in params]
             if len(modes) != 1:
                 fail("movel needs EXACTLY ONE of delta_xyz_m, pose, xyz_m, pose_ref, rotate, until_limit, move, to_limits.", "params")
                 continue
+            blend = params.get("blend_m", 0.0)
+            if not (_num(blend) and 0.0 <= blend <= 0.05):
+                fail("movel blend_m must be a number between 0 and 0.05 metres.", "blend_m")
+                continue
             m = modes[0]
+            if m not in ("pose", "pose_ref") and cur is None:
+                no_pose(f"movel {m}")
+                continue
             if m == "delta_xyz_m":
                 dl = params["delta_xyz_m"]
                 if not _vec(dl, 3):
@@ -1850,15 +2581,12 @@ def resolve_plan(plan, state, lim=None, refs=None):
                 if max(abs(x) for x in dl) > 1.0:
                     fail("delta_xyz_m larger than 1 m (millimetres given as metres?).", "delta_xyz_m")
                     continue
-                if cur is None:
-                    fail("delta_xyz_m needs the current TCP pose, which is unavailable.", "delta_xyz_m")
-                    continue
                 new = [cur[0] + dl[0], cur[1] + dl[1], cur[2] + dl[2]] + cur[3:]
                 if rc.on:
                     new, info = _adjust_target(rc, cur, new, L.get_limits())
                     if new is None:
-                        fail("the arm cannot comfortably move toward that point at all from here. Ask the user: choose a nearer \
-or lower point, or cancel.", "delta_xyz_m", param_override="fit")
+                        fail("the arm cannot comfortably move toward that point at all from here. Ask the user: choose a "
+                             "nearer or lower point, or cancel.", "delta_xyz_m", param_override="fit")
                         continue
                     if info:
                         note, adjusted = adjust_note(info), True
@@ -1867,7 +2595,7 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
                     fail("pose must be six finite numbers.", "pose")
                     continue
                 new = list(params["pose"])
-                if rc.on and cur is not None and not (rep and rep[3] == "side"):   # polygon sides are never adjusted
+                if rc.on and cur is not None and not (rep and rep[3] in ("side", "point")):   # shape points are exact
                     new, info = _adjust_target(rc, cur, new, L.get_limits())
                     if new is None:
                         fail("the arm cannot comfortably move toward that pose at all from here. Ask the user: choose a nearer "
@@ -1879,9 +2607,6 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
                 xyz = params["xyz_m"]
                 if not _vec(xyz, 3):
                     fail("xyz_m must be three finite numbers (metres).", "xyz_m")
-                    continue
-                if cur is None:
-                    fail("xyz_m needs the current TCP pose (position and orientation), which is unavailable.", "xyz_m")
                     continue
                 new = [float(c) for c in xyz] + list(cur[3:])          # absolute position, current tracked orientation
                 if rc.on:
@@ -1895,7 +2620,8 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
             elif m == "pose_ref":
                 ref = refs.get(params["pose_ref"])
                 if ref is None:
-                    fail(f"pose_ref '{params['pose_ref']}' is not available (use 'start' or 'session_start').", "pose_ref")
+                    names = ", ".join(sorted(refs)) or "none"
+                    fail(f"pose_ref '{params['pose_ref']}' is not available (saved poses now: {names}).", "pose_ref")
                     continue
                 new = list(ref)
                 if rc.on and cur is not None:       # a saved pose is returned to EXACTLY or not at all (never adjusted)
@@ -1910,9 +2636,6 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
                 ul = params["until_limit"]
                 if not (isinstance(ul, dict) and ul.get("axis") in ("X", "Y", "Z") and ul.get("side") in ("min", "max")):
                     fail('until_limit must be {"axis":"X|Y|Z","side":"min|max"}.', "until_limit")
-                    continue
-                if cur is None:
-                    fail("until_limit needs the current TCP pose, which is unavailable.", "until_limit")
                     continue
                 dv_ul = [0.0, 0.0, 0.0]
                 dv_ul["xyz".index(ul["axis"].lower())] = 1.0 if ul["side"] == "max" else -1.0
@@ -1957,9 +2680,6 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
                     if dist_m > 1.0:
                         fail("move distance larger than 1 m (millimetres given as metres?).", "distance")
                         continue
-                if cur is None:
-                    fail("move needs the current TCP pose, which is unavailable.", "move")
-                    continue
                 det = room_detail(cur, dvec, rc)
                 room = det["room"]
                 if room is None:
@@ -1998,9 +2718,6 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
                 if not (isinstance(tl, dict) and tl and all(k in ("x", "y", "z") and v in ("min", "max") for k, v in tl.items())):
                     fail('to_limits must look like {"x":"max","y":"max","z":"min"} (any of x, y, z; each "min" or "max").', "to_limits")
                     continue
-                if cur is None:
-                    fail("to_limits needs the current TCP pose, which is unavailable.", "to_limits")
-                    continue
                 lim_now = L.get_limits()
                 new = list(cur)
                 for k, side in tl.items():
@@ -2028,18 +2745,17 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
                 if not (isinstance(r, dict) and r.get("axis") in ("X", "Y", "Z") and _num(r.get("angle_deg"))):
                     fail('rotate must be {"axis":"X|Y|Z","angle_deg":number}.', "rotate")
                     continue
-                if cur is None:
-                    fail("rotate needs the current TCP pose, which is unavailable.", "rotate")
-                    continue
                 new = cur[:3] + rotate_about_base_axis(cur[3:], r["axis"], math.radians(r["angle_deg"]))
             rp = {"pose": [round(x, 9) for x in new], "speed_m_s": sp, "acceleration_m_s2": ac}
+            if blend > 0:
+                rp["r"] = round(float(blend), 9)
             if cur is not None:
                 rc.advance(cur, new)
-            cur, q = new, None
+            cur, q, uncertain = new, None, False
         elif act == "movec":
             if "arc" in params:
                 if cur is None:
-                    fail("arc needs the current TCP pose, which is unavailable.", "arc")
+                    no_pose("arc")
                     continue
                 try:
                     via, to = build_arc_points(cur, params["arc"])
@@ -2049,6 +2765,9 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
             elif "via_pose" in params and "to_pose" in params:
                 if not (_vec(params["via_pose"], 6) and _vec(params["to_pose"], 6)):
                     fail("via_pose and to_pose must be six finite numbers each.", "via_pose/to_pose")
+                    continue
+                if cur is None:
+                    no_pose("movec")
                     continue
                 via, to = [round(x, 6) for x in params["via_pose"]], [round(x, 6) for x in params["to_pose"]]
             else:
@@ -2064,6 +2783,70 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
                 if g_arc is not None:
                     rc.advance_points(arc_samples(g_arc, L.REACH_SAMPLE_STEP_M), cur[3:], to[3:])
             cur, q = list(to), None
+        elif act == "touch":
+            if "direction_vec" in params:
+                dv = params["direction_vec"]
+                if not _vec(dv, 3) or _norm(dv) < 1e-6:
+                    fail("touch.direction_vec must be three numbers, not all zero.", "direction_vec")
+                    continue
+                dvec = [c / _norm(dv) for c in dv]
+            else:
+                dvec = direction_vector(params.get("direction"))
+                if dvec is None:
+                    fail(f"touch direction '{params.get('direction')}' is not defined. Use +X/-X/+Y/-Y/+Z/-Z, a word from "
+                         "DIRECTION_CONVENTION, or direction_vec [x, y, z].", "direction")
+                    continue
+            dk = [k for k in ("max_distance_m", "max_distance_mm") if k in params]
+            if len(dk) > 1:
+                fail("touch: give max_distance_m OR max_distance_mm, not both.", "max_distance")
+                continue
+            if dk:
+                md = params[dk[0]]
+                if not _num(md) or md <= 0:
+                    fail("touch max distance must be a positive number.", "max_distance")
+                    continue
+                md = md if dk[0] == "max_distance_m" else md / 1000.0
+            else:
+                md = min(0.15, L.TOUCH_MAX_DISTANCE_M)
+                note = f"no probe distance given: searching up to {md * 100:.0f} cm"
+            sp = params.get("speed_m_s", min(L.TOUCH_DEFAULT_SPEED, L.get_limits()["max_speed"]))
+            ac = params.get("acceleration_m_s2", min(L.TOUCH_DEFAULT_ACCELERATION, L.get_limits()["max_accel"]))
+            fn = params.get("force_n", L.TOUCH_DEFAULT_FORCE_N)
+            rk = [k for k in ("retract_m", "retract_mm") if k in params]
+            rt = params[rk[0]] if rk else L.TOUCH_DEFAULT_RETRACT_M
+            if rk and rk[0] == "retract_mm" and _num(rt):
+                rt = rt / 1000.0
+            after = params.get("after", "return")
+            if not all(_num(x) for x in (sp, ac, fn, rt)):
+                fail("touch speed_m_s, acceleration_m_s2, force_n and retract must be numbers.", "speed_m_s")
+                continue
+            if after not in ("return", "stay"):
+                fail('touch.after must be "return" (go back to where the touch started) or "stay" (stay just off the '
+                     'contact point).', "after")
+                continue
+            if cur is not None:
+                det = room_detail(cur, dvec, rc)
+                room = det["room"]
+                if room is not None and md > room + 1e-9:
+                    brake = touch_brake_m(sp) if sp > 0 else 0.0
+                    if room <= brake + 0.002:
+                        fail(f"no room to probe in that direction: only {max(room, 0.0) * 1000:.1f} mm before "
+                             f"{edge_name(det)}. Ask the user: choose another direction or cancel.", "max_distance",
+                             param_override="fit")
+                        continue
+                    note = (f"probe stroke shortened from {md * 100:.1f} cm to {room * 100:.1f} cm: {edge_name(det)} "
+                            f"comes first, so the touch can never pass it")
+                    md, adjusted = room, det["by"] == "reach"
+            rp = {"dir": [round(c, 9) for c in dvec], "max_d": round(float(md), 9), "speed_m_s": sp,
+                  "acceleration_m_s2": ac, "force_n": fn, "retract_m": round(float(rt), 9), "after": after}
+            if cur is not None:
+                end = [cur[i] + dvec[i] * md for i in range(3)] + list(cur[3:])
+                rc.advance(cur, end)
+                if after == "return":
+                    rc.advance(end, cur)
+            if after == "stay":
+                cur, uncertain, rc.broken = None, True, True
+            q = None
         elif act == "movej":
             jr = params.get("joints_rad")
             sp = params.get("speed_rad_s", L.DEFAULT_JOINT_SPEED)
@@ -2092,6 +2875,7 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
             tm_j = tool_from_state(state)       # orientation model (works even when the reach check is switched off)
             if tool is not None and tm_j is not None:
                 cur = tcp_position_from_joints(q, tool) + matrix_to_rotvec(_mm3(_flange(q)[0], tm_j.r_tool))
+                uncertain = False
             else:
                 cur = None                      # unknown orientation: any later TCP step is refused (fail closed)
             rp = {"joints_rad": [round(x, 6) for x in q], "speed_rad_s": sp, "acceleration_rad_s2": ac}
@@ -2111,6 +2895,9 @@ or lower point, or cancel.", "delta_xyz_m", param_override="fit")
             name = f"{name} [{rep[3]} {rep[0]}/{rep[1]}]"
         steps.append({"id": len(steps) + 1, "src": path, "name": name, "description": desc, "action": out_action,
                       "plan_action": act, "params": rp, "repeat": rep, "note": note, "adjusted": adjusted})
+    if overflow:
+        findings.append(Finding(f"The plan expands to more than {L.MAX_PROGRAM_LINES} program lines.", kind="global",
+                                limit=f"MAX_PROGRAM_LINES = {L.MAX_PROGRAM_LINES}"))
     return steps, findings
 
 
@@ -2127,7 +2914,9 @@ def expected_line(step):
     """The one canonical line a step must produce. In CODEGEN_MODE 'template' this IS the step's code."""
     p, a = step["params"], step["action"]
     if a == "movel":
-        return f"movel({_p6(p['pose'])}, a={_fmt(p['acceleration_m_s2'])}, v={_fmt(p['speed_m_s'])})"
+        r = p.get("r", 0.0) or 0.0
+        return (f"movel({_p6(p['pose'])}, a={_fmt(p['acceleration_m_s2'])}, v={_fmt(p['speed_m_s'])}"
+                + (f", r={_fmt(r)})" if r > 0 else ")"))
     if a == "movec":
         return (f"movec({_p6(p['via'])}, {_p6(p['to'])}, a={_fmt(p['acceleration_m_s2'])}, "
                 f"v={_fmt(p['speed_m_s'])}, r={_fmt(p.get('r', 0.0))}, mode=0)")
@@ -2135,6 +2924,16 @@ def expected_line(step):
         return f"movej([{', '.join(_fmt(x) for x in p['joints_rad'])}], a={_fmt(p['acceleration_rad_s2'])}, v={_fmt(p['speed_rad_s'])})"
     if a == "gripper":
         return f"rg_grip({_fmt(p['width_mm'])}, {_fmt(p['force_n'])})"
+    if a == "touch":
+        return (f"touch([{', '.join(_fmt(x) for x in p['dir'])}], max_d={_fmt(p['max_d'])}, v={_fmt(p['speed_m_s'])}, "
+                f"a={_fmt(p['acceleration_m_s2'])}, force={_fmt(p['force_n'])}, retract={_fmt(p['retract_m'])}, "
+                f"mode={p['after']})")
+    if a == "branch_if":
+        return cond_line(p["cond"])
+    if a == "branch_else":
+        return "else:"
+    if a == "branch_end":
+        return "end"
     return f"sleep({_fmt(p['seconds'])})"
 
 
@@ -2148,10 +2947,15 @@ def check_step_code_matches(step, code_line):
     if kind != exp_kind:
         return [f"Step action is {step['action']} (expected {exp_kind}) but the code is {kind}."]
     errs = []
-    keys = {"movel": ("vec", "a", "v"), "movej": ("vec", "a", "v"), "movec": ("via", "to", "a", "v", "r"),
-            "gripper": ("width", "force"), "sleep": ("seconds",)}[kind]
+    keys = {"movel": ("vec", "a", "v", "r"), "movej": ("vec", "a", "v"), "movec": ("via", "to", "a", "v", "r"),
+            "gripper": ("width", "force"), "sleep": ("seconds",),
+            "touch": ("dir", "max_d", "v", "a", "force", "retract", "mode"), "if": ("cond",), "else": (), "end": ()}[kind]
     for k in keys:
         a_, b_ = d[k], exp[k]
+        if isinstance(a_, (str, dict)):
+            if a_ != b_:
+                errs.append(f"Code value '{k}' does not match the plan step ({a_} vs {b_}).")
+            continue
         pairs = zip(a_, b_) if isinstance(a_, list) else [(a_, b_)]
         if any(abs(x - y) > 1e-6 for x, y in pairs):
             errs.append(f"Code value '{k}' does not match the plan step ({a_} vs {b_}).")
@@ -2204,36 +3008,118 @@ GRIPPER_WIDTH_READ_TIMEOUT_S = 5.0           # s to wait for the width readback 
 GRIPPER_WIDTH_TOL_MM_DEFAULT = 2.0           # mm; overridden by GRIPPER_WIDTH_TOL_MM in limits.py if present   # OnRobot URCap XML-RPC server on the controller (the same server the URCap uses)
 
 
+def _ur_cond(cond):
+    """URScript expression of a branch condition (evaluated on the controller at run time)."""
+    t = cond["type"]
+    if t == "touched":
+        return "ai_touch_hit" if cond["value"] else "not ai_touch_hit"
+    if t == "touch_distance":
+        return f"ai_touch_d {cond['op']} {_fmt(cond['value'])}"
+    if t == "gripper_width":
+        return f"rpc_grip.rg_get_width(0) {cond['op']} {_fmt(cond['value'])}"
+    return (f"get_standard_digital_in({int(cond['index'])})" if cond["value"]
+            else f"not get_standard_digital_in({int(cond['index'])})")
+
+
+def _touch_script(d):
+    """Guarded probing move: speedl() in short slices while the TCP force stays below the threshold and the stroke is not
+    used up; stopl() on contact. The result goes to ai_touch_hit / ai_touch_d (for if-conditions) and to the RTDE output
+    registers int 1 (1 contact, 0 none) and float 1 (travel in m). Then back to the start (return) or off the contact (stay)."""
+    u, v, a = d["dir"], d["v"], d["a"]
+    limit = max(0.0, d["max_d"] - touch_brake_m(v))
+    vel = ", ".join(_fmt(c * v) for c in u)
+    out = ["ai_t_start = get_actual_tcp_pose()",
+           "zero_ftsensor()",
+           "sleep(0.3)",
+           "ai_touch_hit = False",
+           "ai_touch_d = 0.0",
+           f"while (not ai_touch_hit) and (ai_touch_d < {_fmt(limit)}):",
+           f"  speedl([{vel}, 0.0, 0.0, 0.0], {_fmt(a)}, {_fmt(L.TOUCH_LOOP_DT_S)})",
+           "  ai_f = get_tcp_force()",
+           f"  if norm([ai_f[0], ai_f[1], ai_f[2]]) > {_fmt(d['force'])}:",
+           "    ai_touch_hit = True",
+           "  end",
+           "  ai_touch_d = point_dist(get_actual_tcp_pose(), ai_t_start)",
+           "end",
+           f"stopl({_fmt(L.TOUCH_STOP_ACCELERATION)})",
+           "if ai_touch_hit:",
+           "  write_output_integer_register(1, 1)",
+           "else:",
+           "  write_output_integer_register(1, 0)",
+           "end",
+           "write_output_float_register(1, ai_touch_d)"]
+    if d["mode"] == "return":
+        out.append(f"movel(ai_t_start, a={_fmt(a)}, v={_fmt(v)})")
+    elif d["retract"] > 0:
+        back = ", ".join(_fmt(-c * d["retract"]) for c in u)
+        out += ["if ai_touch_hit:",
+                f"  movel(pose_add(get_actual_tcp_pose(), p[{back}, 0.0, 0.0, 0.0]), a={_fmt(a)}, v={_fmt(v)})",
+                "end"]
+    return out
+
+
 def _urscript_body(body_lines, readback=False):
-    """Gripper lines become an XML-RPC call to the OnRobot URCap server. Plain `rg_grip(...)` cannot be used on the
+    """Validated instruction lines -> URScript lines (indented for the def block and for if/else blocks).
+    Gripper lines become an XML-RPC call to the OnRobot URCap server. Plain `rg_grip(...)` cannot be used on the
     secondary port: URCap functions exist only in the program that the pendant loads (the 'boilerplate'), so the
     controller reports them as unknown. rpc_factory is a built-in URScript function, so no boilerplate is needed.
     The return code is checked; a fixed wait follows, because the XML-RPC call returns before the gripper has moved.
     readback=True (gripper-only programs): the measured width is read back and written to output float register 0,
-    where the controller sends it to us over RTDE (output_double_register_0)."""
-    out = []
+    where the controller sends it to us over RTDE (output_double_register_0).
+    touch lines become a guarded speedl loop (see _touch_script); if/else/end become URScript if blocks."""
+    out, ind = [], 1
+
+    def emit(text):
+        out.append("  " * ind + text)
     for ln in body_lines:
-        m = RE_GRIP.match(ln.strip())
-        if m:
-            out.append(f"  grip_rc = rpc_grip.rg_grip(0, {m.group(1)} + 0.0, {m.group(2)} + 0.0)")
-            out.append("  if grip_rc != 0:")
-            out.append('    popup("OnRobot RG grip returned an error. Program halted.", title="AI gripper", error=True, blocking=False)')
-            out.append("    halt")
-            out.append("  end")
-            out.append(f"  sleep({L.GRIPPER_MOVE_ESTIMATE_SECONDS})")
+        s = ln.strip()
+        kind, d = parse_instruction(s)
+        if kind == "gripper":
+            emit(f"grip_rc = rpc_grip.rg_grip(0, {_fmt(d['width'])} + 0.0, {_fmt(d['force'])} + 0.0)")
+            emit("if grip_rc != 0:")
+            emit('  popup("OnRobot RG grip returned an error. Program halted.", title="AI gripper", error=True, blocking=False)')
+            emit("  halt")
+            emit("end")
+            emit(f"sleep({L.GRIPPER_MOVE_ESTIMATE_SECONDS})")
             if readback:
-                out.append("  grip_w = rpc_grip.rg_get_width(0)")
-                out.append("  write_output_float_register(0, grip_w)")
+                emit("grip_w = rpc_grip.rg_get_width(0)")
+                emit("write_output_float_register(0, grip_w)")
+        elif kind == "touch":
+            for t in _touch_script(d):
+                emit(t)
+        elif kind == "if":
+            emit(f"if {_ur_cond(d['cond'])}:")
+            ind += 1
+        elif kind == "else":
+            ind -= 1
+            emit("else:")
+            ind += 1
+        elif kind == "end":
+            ind -= 1
+            emit("end")
         else:
-            out.append("  " + ln)
+            emit(s)
     return out
+
+
+def _needs_grip_rpc(body_lines):
+    for ln in body_lines:
+        try:
+            kind, d = parse_instruction(ln)
+        except ValueError:
+            continue
+        if kind == "gripper" or (kind == "if" and d["cond"]["type"] == "gripper_width"):
+            return True
+    return False
 
 
 def build_urscript(body_lines, token, marker=True):
     """marker=True (arm motion present): the end-of-program register write is appended and RTDE confirms it.
     marker=False (gripper-only): no end marker; the measured width is read back instead (see execute)."""
     has_grip = any(RE_GRIP.match(ln.strip()) for ln in body_lines)
-    decl = f'  rpc_grip = rpc_factory("xmlrpc", "{GRIPPER_RPC_URL}")\n' if has_grip else ""
+    decl = f'  rpc_grip = rpc_factory("xmlrpc", "{GRIPPER_RPC_URL}")\n' if _needs_grip_rpc(body_lines) else ""
+    if any(ln.strip().startswith(("touch(", "if touch", "if not touch")) for ln in body_lines):
+        decl += "  ai_touch_hit = False\n  ai_touch_d = 0.0\n  write_output_integer_register(1, -1)\n"
     readback = has_grip and not marker
     if readback:
         decl += "  write_output_float_register(0, -1.0)\n"     # sentinel: -1.0 means 'no width read yet'
@@ -2278,6 +3164,7 @@ class Robot:
         self._busy = threading.Lock()    # only one program at a time
         self._token_counter = int(time.time()) % 1_000_000 + 1000
         self.session_start_pose = None   # TCP pose when this program first saw the robot ("session_start")
+        self.last_touch = None           # {"hit": bool, "distance_m": float, "simulated": bool} after a program with touch
         self._sim = None
         if dry_run:
             q = list(L.SIM_START_JOINTS)
@@ -2347,9 +3234,13 @@ class Robot:
         finally:
             s.close()
 
-    def _wait_for_completion(self, token, expect_pose, timeout, gripper_only=False):
+    def _wait_for_completion(self, token, expect_pose, timeout, gripper_only=False, expect_q=None, est_seconds=0.0):
+        """Completion ladder: end marker + at rest (+ expected pose/joints when known) = CONFIRMED; without a marker the
+        expected pose or joint target at rest = CONFIRMED; if the end point depends on a run-time branch/touch and there is
+        no marker, the estimated duration elapsed + at rest = TIMED (never claimed as confirmed)."""
         t0 = time.monotonic()
         seen_token = False
+        rest_since = None
         while time.monotonic() - t0 < timeout:
             if self.stop_requested.is_set():
                 return ExecutionResult("STOPPED", "Stop requested by the operator during execution.")
@@ -2360,20 +3251,34 @@ class Robot:
             if self.rtde.token_available and st.token_register == token:
                 seen_token = True
             speed_ok = st.speed_norm() is None or st.speed_norm() < L.STOP_SPEED_EPSILON_M_S
+            joints_still = st.joint_speed_max() is None or st.joint_speed_max() < L.STOP_JOINT_SPEED_EPSILON_RAD_S
             pose_ok = True
             if expect_pose is not None and st.pose is not None:
                 pose_ok = (_dist(st.pose, expect_pose) <= L.POSE_POSITION_TOLERANCE_M
                            and rotation_angle_between(st.pose[3:], expect_pose[3:]) <= L.POSE_ORIENTATION_TOLERANCE_RAD)
+            joints_ok = True
+            if expect_q is not None and st.q is not None:
+                joints_ok = max(abs(a - b) for a, b in zip(st.q, expect_q)) <= L.POSE_JOINT_TOLERANCE_RAD
+            rest_since = (rest_since or time.monotonic()) if (speed_ok and joints_still) else None
+            elapsed = time.monotonic() - t0
             if self.rtde.token_available:
                 # Token path: works for both arm motion and gripper-only programs.
-                if seen_token and speed_ok and pose_ok:
+                if seen_token and speed_ok and pose_ok and joints_ok:
                     return ExecutionResult("COMPLETED_CONFIRMED", "Program end marker seen and robot at rest"
-                                           + (" at the expected pose." if expect_pose is not None else "."))
+                                           + (" at the expected pose." if expect_pose is not None else
+                                              " at the expected joint position." if expect_q is not None else "."))
             else:
                 # No RTDE token register (e.g. URCap occupies it, or older firmware).
-                if expect_pose is not None and pose_ok and speed_ok and time.monotonic() - t0 > 1.0:
-                    return ExecutionResult("COMPLETED_CONFIRMED",
-                                           "Robot at rest at the expected pose (no end marker available).")
+                if (expect_pose is not None or expect_q is not None) and pose_ok and joints_ok and speed_ok and elapsed > 1.0:
+                    return ExecutionResult("COMPLETED_CONFIRMED", "Robot at rest at the expected "
+                                           + ("pose" if expect_pose is not None else "joint position")
+                                           + " (no end marker available).")
+                if (expect_pose is None and expect_q is None and not gripper_only and elapsed >= est_seconds + 1.0
+                        and rest_since is not None and time.monotonic() - rest_since >= L.TIMED_COMPLETION_REST_SECONDS
+                        and st.runtime_state in (None, 1)):
+                    return ExecutionResult("COMPLETED_TIMED", "The end point depends on a run-time branch or touch and "
+                                           "no end marker is available: the estimated duration elapsed and the robot is at "
+                                           "rest. NOT confirmed by software: check the robot.")
                 # Gripper-only: no pose change and no token — use a conservative timed wait.
                 if gripper_only and time.monotonic() - t0 >= L.GRIPPER_FALLBACK_WAIT_SECONDS:
                     return ExecutionResult("COMPLETED_TIMED",
@@ -2408,7 +3313,14 @@ class Robot:
                 return ExecutionResult("REFUSED", "The robot moved since this plan was validated; ask again so it is re-validated and re-approved.")
             if self.dry_run:
                 self._simulate(fresh)
-                return ExecutionResult("SIMULATED", "Dry-run only: nothing was sent to any robot and nothing physical happened.")
+                extra = ""
+                if fresh.has_touch:
+                    self.last_touch = {"hit": False, "distance_m": None, "simulated": True}
+                    extra = " Simulated touch: no force sensor in dry-run, so 'no contact' was assumed."
+                if fresh.paths > 1:
+                    extra += f" {fresh.paths} execution paths were validated; the simulation followed the first one."
+                return ExecutionResult("SIMULATED", "Dry-run only: nothing was sent to any robot and nothing physical "
+                                       "happened." + extra)
             gripper_only = fresh.has_gripper and not fresh.has_motion
             self._token_counter += 1
             token = self._token_counter
@@ -2425,9 +3337,13 @@ class Robot:
                 return ExecutionResult("SENT_NOT_CONFIRMED", "Command sent; not waiting for completion.")
             timeout = fresh.estimated_seconds * 2 + L.EXECUTION_TIMEOUT_MARGIN_SECONDS
             r = self._wait_for_completion(token, fresh.final_pose, timeout,
-                                          gripper_only=fresh.has_gripper and not fresh.has_motion)
+                                          gripper_only=fresh.has_gripper and not fresh.has_motion,
+                                          expect_q=fresh.final_joint_target if fresh.final_pose is None else None,
+                                          est_seconds=fresh.estimated_seconds)
             if r.status == "SENT_NOT_CONFIRMED":
                 self.fault_latched = "program completion was not confirmed; verify the robot, then restart this application"
+            if fresh.has_touch:
+                r.detail += self._touch_readback()
             return r
         finally:
             self._busy.release()
@@ -2478,10 +3394,22 @@ class Robot:
         return ExecutionResult("COMPLETED_WIDTH_MISMATCH", f"Gripper width measured {measured:.1f} mm, target {target:.1f} mm. "
                                "Probably an object is in the fingers or the move did not reach the target. Check the gripper.")
 
+    def _touch_readback(self):
+        """' Touch: contact after 23.4 mm.' from the RTDE output registers 1 (if configured), and remember it."""
+        st = self.get_state(max_age=max(L.STATE_MAX_AGE_SECONDS, 2.0))
+        if st is None or not (self.rtde and self.rtde.touch_available) or st.int_register_1 in (None, -1):
+            self.last_touch = None
+            return " Touch result: not reported (RTDE output_int_register_1 unavailable)."
+        hit, d = st.int_register_1 == 1, st.double_register_1
+        self.last_touch = {"hit": hit, "distance_m": d, "simulated": False}
+        return (f" Touch: {'CONTACT' if hit else 'no contact'} after {d * 1000:.1f} mm." if d is not None
+                else f" Touch: {'CONTACT' if hit else 'no contact'}.")
+
     def _simulate(self, res):
         pose_now = res.final_pose if res.final_pose is not None else res.final_pose_est
         if pose_now is not None:
-            self._sim = RobotState("SIMULATED", q=res.final_q, pose=list(pose_now), tcp_speed=[0.0] * 6,
+            q_now = res.final_q if res.final_q is not None else res.final_q_est
+            self._sim = RobotState("SIMULATED", q=q_now, pose=list(pose_now), tcp_speed=[0.0] * 6,
                                    qd=[0.0] * 6, robot_mode=7, safety_mode=1, runtime_state=1)
 
     # --- home ---

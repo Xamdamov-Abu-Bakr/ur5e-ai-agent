@@ -16,11 +16,11 @@ OLLAMA_URL = "http://localhost:11434" # local Ollama only. No cloud, no external
 OLLAMA_MODEL = "gpt-oss:20b"          # Tested with this tag; set another installed Ollama model explicitly if desired.
 LLM_TIMEOUT_SECONDS = 600.0           # s, per request (a 20B model on CPU can be slow)
 LLM_TEMPERATURE = 0.1                 # low = more repeatable plans/code
-LLM_NUM_CTX = 16384                   # tokens of context requested from Ollama
+LLM_NUM_CTX = 32768                   # tokens of context requested from Ollama (more primitives = longer prompt)
 LLM_MAX_OUTPUT_TOKENS = 8192          # tokens per reply (gpt-oss "thinking" uses part of this)
 LLM_THINK = "medium"                  # "low" | "medium" | "high", or None to omit the option
 LLM_JSON_RETRIES = 2                  # re-asks when a reply is not valid JSON/schema (no robot action)
-PLANNER_MAX_TOOL_CALLS = 3            # max read-only tool calls (e.g. get_robot_state) per task
+PLANNER_MAX_TOOL_CALLS = 4            # max read-only tool calls (get_robot_state, get_limits, get_self_report) per task
 LLM_EMPTY_RETRIES = 2                 # an EMPTY reply is retried this many times with a SHORT focused prompt
 LLM_RETRY_THINK = "low"               # reasoning effort used for those short retries (None = same as LLM_THINK)
 CODEGEN_MODE = "template"             # "template": step code is rendered by software from the plan step
@@ -87,7 +87,7 @@ MAX_JOINT_ACCELERATION = 1.0          # rad/s^2
 # Conservative joint bounds in RADIANS, order: base, shoulder, elbow, wrist1, wrist2, wrist3
 JOINT_LIMITS_RAD = [(-6.0, 6.0), (-3.3, 3.3), (-3.3, 3.3),
                     (-6.0, 6.0), (-6.0, 6.0), (-6.0, 6.0)]
-MAX_SLEEP_SECONDS = 10.0              # s per sleep() call
+MAX_SLEEP_SECONDS = 60.0              # s per sleep() call
 PATH_SAMPLE_STEP_M = 0.005            # m, spacing of path samples used for workspace checks
 
 # ---------------------------------------------------------------------
@@ -109,13 +109,13 @@ GRIPPER_FORCE_MAX_N = 40.0            # N
 # ---------------------------------------------------------------------
 # Plan step actions the planner may use. Only actions implemented in robot_sender.CAPABILITIES work:
 # loop/movep/distance are NOT implemented, so they are not exposed (the planner must say "unsupported").
-ALLOWED_ACTIONS = ("movel", "movej", "movec", "home", "repeat", "gripper", "sleep")
-MAX_REPEAT_COUNT = 20                 # repeat blocks are expanded by software into validated flat steps
+ALLOWED_ACTIONS = ("movel", "movej", "movec", "home", "repeat", "gripper", "sleep", "touch", "if")
+MAX_REPEAT_COUNT = 100                # repeat blocks are expanded by software into validated flat steps
 MIN_ARC_RADIUS_M = 0.005              # m   movec circles smaller than this are rejected
 MAX_ARC_RADIUS_M = 0.5                # m   movec circles larger than this are rejected
 MAX_ARC_SWEEP_DEG = 350.0             # deg arcs of (almost) full circles are rejected
-MAX_PLAN_STEPS = 15
-MAX_PROGRAM_LINES = 40
+MAX_PLAN_STEPS = 40                   # top-level plan steps written by the planner
+MAX_PROGRAM_LINES = 300               # expanded program lines (shapes, repeats, branches); each line is validated
 MAX_REPAIR_ATTEMPTS = 3               # repairs after the first generation
 APPROVAL_TIMEOUT_SECONDS = 300.0      # s to type APPROVE, otherwise nothing runs
 # Gripper-only programs: rg_grip() returns control immediately (OnRobot URCap is async).
@@ -124,7 +124,6 @@ LIMIT_MARGIN_M = 0.001                # m  "until limit" moves stop this far INS
 EXACT_RETURN_TOL_M = 0.0001           # m  a return to a saved pose counts as exact within this distance (0.1 mm)
 GRIPPER_TIMED_MARGIN_SECONDS = 2.0    # s  extra wait for gripper-only programs (no end marker, timed completion)
 GRIPPER_MOVE_ESTIMATE_SECONDS = 3.0   # s  planning estimate for one rg_grip (blocking call; the URCap waits for the move)
-GRIPPER_SETTLE_SLEEP_SECONDS = 3.5    # s injected after each rg_grip() before the end-marker write
 # If output_int_register_0 is unavailable (URCap conflict), fall back to a timed wait instead.
 GRIPPER_FALLBACK_WAIT_SECONDS = 6.0   # s to wait after script send when token is unavailable
 STOP_CONFIRM_TIMEOUT_SECONDS = 5.0    # s to wait for "robot is really stopped"
@@ -201,6 +200,37 @@ SELF_COLLISION_MARGIN_M = 0.02        # m   extra clearance kept between any two
 # cylinder around the base axis (column + tool + margin) below this height.
 BASE_KEEPOUT_RADIUS_M = BASE_COLUMN_RADIUS_M + TOOL_RADIUS_M + SELF_COLLISION_MARGIN_M   # m (0.20)
 BASE_KEEPOUT_HEIGHT_M = 0.60          # m   height of that cylinder above the base plane
+
+# ---------------------------------------------------------------------
+# L. Tool contact (touch), conditional branches (if/else), complex shapes, named poses
+# ---------------------------------------------------------------------
+# touch: the TCP moves along a direction with speedl() until the built-in UR5e force/torque sensor feels more than
+# force_n (contact) or max_distance is used up. The WHOLE probe path (to max_distance) is validated like a movel.
+TOUCH_DEFAULT_SPEED = 0.01            # m/s   probing speed when the plan gives none (slow = gentle contact)
+TOUCH_MAX_SPEED = 0.05                # m/s   probing speed cap (also capped by the active max_speed)
+TOUCH_DEFAULT_ACCELERATION = 0.05     # m/s^2
+TOUCH_DEFAULT_FORCE_N = 15.0          # N     contact threshold when the plan gives none
+TOUCH_FORCE_MIN_N = 3.0               # N     below this the sensor noise would trigger "contact"
+TOUCH_FORCE_MAX_N = 80.0              # N     above this the probe presses too hard
+TOUCH_MAX_DISTANCE_M = 0.30           # m     longest probe stroke
+TOUCH_DEFAULT_RETRACT_M = 0.005       # m     after contact the TCP backs off this much (after = "stay")
+TOUCH_STOP_ACCELERATION = 1.0         # m/s^2 deceleration of stopl() when contact is felt (a stop, not a motion)
+TOUCH_LOOP_DT_S = 0.02                # s     control period of the probing loop (speedl time slice)
+# if/else: conditions are read at RUN time on the controller (touch result, gripper width, digital input).
+# The validator checks EVERY possible branch combination (and several contact positions for touch "stay").
+MAX_IF_DEPTH = 3                      # nested if blocks
+MAX_VALIDATION_PATHS = 64             # branch/outcome combinations the validator walks (more = refused, not guessed)
+DIGITAL_INPUTS = 8                    # standard digital inputs 0..7 usable in conditions (read only)
+# Shapes (shape action): smooth curves are movel chains with a small blend radius so the arm does not stop at every point.
+SHAPE_BLEND_M = 0.002                 # m   blend radius between shape points (capped at 25 % of the shortest segment)
+SHAPE_DEFAULT_POINTS = 48             # points per closed curve (ellipse, figure8, heart) / per turn (spiral, helix)
+SHAPE_MAX_SIZE_M = 0.6                # m   largest shape dimension (typo protection: mm given as m)
+POLYGON_MAX_SIDES = 36
+# Named poses (/pose save NAME): stored here, usable in plans as {"pose_ref": "NAME"} (exact return, never adjusted).
+POSES_FILE = "poses.json"
+TIMED_COMPLETION_REST_SECONDS = 1.0   # s at rest after the estimated duration => COMPLETED_TIMED when no end marker exists
+POSE_JOINT_TOLERANCE_RAD = 0.01       # rad "arrived" tolerance for programs that end with a joint move
+RTDE_RECONNECT_SECONDS = 1.0          # s between automatic reconnect attempts when the RTDE stream is lost
 
 # =====================================================================
 # ============ END OF EDITABLE SETTINGS -- code below ================
@@ -282,6 +312,14 @@ def check_static_config():
     if isinstance(REACH_MAX_ROT_STEP_RAD, (int, float)) and isinstance(REACH_MAX_JOINT_JUMP_RAD, (int, float)) \
             and not REACH_MAX_ROT_STEP_RAD < REACH_MAX_JOINT_JUMP_RAD:
         p.append("REACH_MAX_ROT_STEP_RAD must be smaller than REACH_MAX_JOINT_JUMP_RAD.")
+    if not TOUCH_FORCE_MIN_N < TOUCH_DEFAULT_FORCE_N <= TOUCH_FORCE_MAX_N:
+        p.append("TOUCH_DEFAULT_FORCE_N must lie in (TOUCH_FORCE_MIN_N, TOUCH_FORCE_MAX_N].")
+    if not 0 < TOUCH_DEFAULT_SPEED <= TOUCH_MAX_SPEED:
+        p.append("TOUCH_DEFAULT_SPEED must be in (0, TOUCH_MAX_SPEED].")
+    for n in ("MAX_IF_DEPTH", "MAX_VALIDATION_PATHS", "DIGITAL_INPUTS", "SHAPE_DEFAULT_POINTS", "POLYGON_MAX_SIDES"):
+        v = globals()[n]
+        if not isinstance(v, int) or v < 1:
+            p.append(f"{n} must be an integer >= 1.")
     if not (isinstance(UI_MIN_TASK_CHARS, int) and isinstance(UI_MAX_TASK_CHARS, int)
             and 1 <= UI_MIN_TASK_CHARS < UI_MAX_TASK_CHARS):
         p.append("UI_MIN_TASK_CHARS / UI_MAX_TASK_CHARS must be integers with 1 <= min < max.")
@@ -290,7 +328,10 @@ def check_static_config():
               "REACH_MAX_JOINT_JUMP_RAD", "REACH_MAX_ROT_STEP_RAD", "REACH_SINGULARITY_MARGIN_RAD", "REACH_ADJUST_BUFFER_M", "BASE_COLUMN_RADIUS_M",
               "BASE_COLUMN_HEIGHT_M", "UPPER_ARM_RADIUS_M", "FOREARM_RADIUS_M", "WRIST_RADIUS_M", "TOOL_RADIUS_M",
               "DEFAULT_JOINT_SPEED", "DEFAULT_JOINT_ACCELERATION", "MAX_JOINT_SPEED",
-              "MAX_JOINT_ACCELERATION", "MAX_SLEEP_SECONDS", "PATH_SAMPLE_STEP_M", "BASE_KEEPOUT_RADIUS_M", "BASE_KEEPOUT_HEIGHT_M"):
+              "MAX_JOINT_ACCELERATION", "MAX_SLEEP_SECONDS", "PATH_SAMPLE_STEP_M", "BASE_KEEPOUT_RADIUS_M", "BASE_KEEPOUT_HEIGHT_M",
+              "TOUCH_MAX_SPEED", "TOUCH_DEFAULT_ACCELERATION", "TOUCH_MAX_DISTANCE_M", "TOUCH_STOP_ACCELERATION",
+              "TOUCH_LOOP_DT_S", "SHAPE_BLEND_M", "SHAPE_MAX_SIZE_M", "TIMED_COMPLETION_REST_SECONDS",
+              "POSE_JOINT_TOLERANCE_RAD", "RTDE_RECONNECT_SECONDS"):
         v = globals()[n]
         if not (isinstance(v, (int, float)) and math.isfinite(v) and v > 0):
             p.append(f"{n} must be a positive finite number.")
